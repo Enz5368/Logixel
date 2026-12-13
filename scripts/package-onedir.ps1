@@ -1,0 +1,28 @@
+$ErrorActionPreference='Stop'
+Set-Location (Join-Path $PSScriptRoot '..')
+$out=Join-Path (Get-Location) 'dist/Logixel-dev-win64'
+$qt=(Resolve-Path .deps/qt/6.8.3/mingw_64).Path
+$sdk=(Resolve-Path .deps/mlt-sdk).Path
+$ff=(Get-ChildItem .deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1).FullName
+$cc=(Resolve-Path .deps/qt/Tools/mingw1310_64/bin).Path
+$env:Path="$qt/bin;$cc;"+$env:Path
+foreach($dir in '','plugins/mlt','share/mlt-7','licenses'){
+    New-Item -ItemType Directory -Force (Join-Path $out $dir) | Out-Null
+}
+Copy-Item build/qtkit/Release/Logixel.exe $out -Force
+& "$qt/bin/windeployqt.exe" --release --no-translations --no-compiler-runtime --qmldir ui --plugindir "$out/plugins" "$out/Logixel.exe"
+if($LASTEXITCODE){throw 'Déploiement Qt'}
+foreach($name in 'libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll'){Copy-Item "$cc/$name" $out -Force}
+Copy-Item "$ff/bin/*.dll","$ff/bin/ffmpeg.exe","$ff/bin/ffprobe.exe" $out -Force
+Copy-Item (Get-ChildItem $sdk -Recurse -Filter 'libmlt-7.dll').FullName $out -Force
+Copy-Item "$sdk/lib/mlt/*.dll" "$out/plugins/mlt" -Force
+Copy-Item .deps/ucrt64/bin/libiconv-2.dll,.deps/ucrt64/bin/libdl.dll $out -Force
+Copy-Item "$sdk/share/mlt/*",.deps/mlt/profiles "$out/share/mlt-7" -Recurse -Force
+Copy-Item packaging/README.txt,packaging/LICENSES.txt,packaging/qt.conf $out -Force
+Copy-Item .deps/mlt/COPYING "$out/licenses/MLT.txt" -Force
+Copy-Item "$ff/LICENSE.txt" "$out/licenses/FFmpeg.txt" -Force
+Copy-Item .deps/ucrt64/share/licenses/* "$out/licenses" -Recurse -Force
+Copy-Item "$qt/sbom" "$out/licenses/Qt-SBOM" -Recurse -Force
+Copy-Item .deps/notices/* "$out/licenses" -Force
+& "$out/ffmpeg.exe" -version | Out-File "$out/licenses/ffmpeg-build.txt" -Encoding utf8
+if($LASTEXITCODE){throw 'FFmpeg indisponible'}

@@ -1,0 +1,13 @@
+Logixel utilise Qt 6.8.3 (Qt Base, Declarative, SVG), MLT 7.42.0
+(framework, core et avformat), FFmpeg 8.1 en bibliothèques partagées et
+les composants de support MinGW-w64. Les licences et avis fournis avec cette
+édition se trouvent dans licenses/. Le logiciel permet de remplacer les DLL.
+
+Qt : https://download.qt.io/archive/qt/6.8/6.8.3/submodules/
+MLT : https://github.com/mltframework/mlt/tree/v7.42.0
+FFmpeg : https://github.com/FFmpeg-Builds/FFmpeg-Builds
+FFmpeg et options de construction : licenses/ffmpeg-build.txt
+OpenH264 : https://github.com/cisco/openh264
+libiconv : https://www.gnu.org/software/libiconv/
+dlfcn-win32 : https://github.com/dlfcn-win32/dlfcn-win32
+MinGW-w64 : https://www.mingw-w64.org/
