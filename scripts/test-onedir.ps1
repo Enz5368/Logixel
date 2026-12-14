@@ -13,6 +13,9 @@ $env:QT_FORCE_STDERR_LOGGING='1'
 $env:QML_IMPORT_PATH=''
 & $ff -nostdin -v error -f lavfi -i 'testsrc2=s=180x320:r=30:d=6' -f lavfi -i 'aevalsrc=if(between(t\,2.5\,2.7)+between(t\,4.5\,4.7)\,0.5*sin(2*PI*440*t)\,0):s=48000:d=6' -c:v libopenh264 -b:v 1M -c:a aac -shortest $clip
 if($LASTEXITCODE){throw 'Génération du MOV'}
+$preview=Join-Path $scratch 'Moniteur.png'
+$window=Start-Process -FilePath "$package/Logixel.exe" -ArgumentList @('--test-window',('"'+$preview+'"'),('"'+$clip+'"')) -WorkingDirectory $scratch -WindowStyle Hidden -PassThru -Wait -RedirectStandardError "$scratch/preview.log"
+if($window.ExitCode -ne 0 -or !(Test-Path -LiteralPath $preview)){Get-Content "$scratch/preview.log"; throw "Lecture impossible : $scratch"}
 $app=Start-Process -FilePath "$package/Logixel.exe" -ArgumentList @('--test-segment',('"'+$clip+'"'),('"'+$movie+'"')) -WorkingDirectory $scratch -WindowStyle Hidden -PassThru -RedirectStandardError "$scratch/diagnostic.txt"
 $null=$app.Handle
 if(!$app.WaitForExit(90000)){$app.Kill(); throw "Délai dépassé, voir $scratch"}

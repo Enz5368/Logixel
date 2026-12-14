@@ -48,7 +48,7 @@ ApplicationWindow {
             Rectangle {Layout.leftMargin: 7; width: 1; height: 22; color: "#42494e"}
             Txt {text: "Montage"; color: win.soft}
             Item {Layout.fillWidth: true}
-            Action {text: ed.busy?"Annuler l’export":"Exporter en MP4"; accent: true; enabled: ed.count>0; onClicked: ed.busy?ed.cancel():save.open()}
+            Action {text: ed.preparing?"Annuler l’import":ed.busy?"Annuler l’export":"Exporter en MP4"; accent: true; enabled: ed.count>0 || ed.busy; onClicked: ed.busy?ed.cancel():save.open()}
         }
         RowLayout {
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 8
@@ -68,8 +68,8 @@ ApplicationWindow {
                     Rectangle {Layout.fillWidth: true; Layout.fillHeight: true; color: "#0c0e10"; radius: 4; clip: true
                         Preview {id: ed; objectName: "editor"; anchors.fill: parent}
                         Column {visible: !ed.count; anchors.centerIn: parent; spacing: 8
-                            Txt {anchors.horizontalCenter: parent.horizontalCenter; text: "Votre premier montage"; font.pixelSize: 20}
-                            Txt {anchors.horizontalCenter: parent.horizontalCenter; text: "Importez une vidéo pour commencer."; color: win.soft}
+                            Txt {anchors.horizontalCenter: parent.horizontalCenter; text: ed.preparing?"Préparation de la vidéo":"Votre premier montage"; font.pixelSize: 20}
+                            Txt {anchors.horizontalCenter: parent.horizontalCenter; text: ed.preparing?"Conversion HDR vers SDR":"Importez une vidéo pour commencer."; color: win.soft}
                         }
                     }
                     RowLayout {Layout.fillWidth: true
@@ -91,11 +91,31 @@ ApplicationWindow {
                 }
             }
         }
-        Card {Layout.fillWidth: true; Layout.preferredHeight: 164
+        Card {Layout.fillWidth: true; Layout.preferredHeight: 190
             ColumnLayout {anchors.fill: parent; anchors.margins: 14; spacing: 7
                 RowLayout {Layout.fillWidth: true; Cap {text:"TIMELINE"} Item {Layout.fillWidth:true}
                     Action {text:"Entrée  [I]"; enabled: ed.count>0 && !ed.busy; onClicked: ed.mark(true)}
                     Action {text:"Sortie  [O]"; enabled: ed.count>0 && !ed.busy; onClicked: ed.mark(false)}
+                }
+                Item {
+                    id: ruler
+                    Layout.fillWidth: true; Layout.preferredHeight: 24
+                    readonly property int divisions: Math.max(2, Math.floor(width / 130))
+                    Repeater {
+                        model: ruler.divisions*5 + 1
+                        delegate: Rectangle {
+                            required property int index
+                            x: (ruler.width-1)*index/(5*ruler.divisions)
+                            width: 1; height: index%5===0 ? 8 : 4
+                            anchors.bottom: parent.bottom; color: "#66737c"
+                            Txt {
+                                visible: index%5===0 && index<5*ruler.divisions && ed.count>0
+                                anchors.bottom: parent.top
+                                text: win.tc(Math.round(ed.count*index/(ruler.divisions*5)))
+                                font.family: "Consolas"; font.pixelSize: 11; color: win.soft
+                            }
+                        }
+                    }
                 }
                 Rectangle {id: track; Layout.fillWidth:true; Layout.fillHeight:true; color:"#14191c"; radius:4; clip:true
                     Rectangle {visible: ed.count>0; x:track.width*ed.first/Math.max(1,ed.count); width:track.width*(ed.limit-ed.first)/Math.max(1,ed.count); height:parent.height; color:"#294b44"; border.color:win.mint; radius:4}

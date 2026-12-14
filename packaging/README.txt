@@ -10,6 +10,10 @@ Exporter en MP4 crée un nouveau fichier. Choisissez un nom encore disponible.
 
 Profil livré : SDR, H.264 logiciel OpenH264, AAC si la source a une piste audio,
 30 images/s et image adaptée à une enveloppe 1920x1080 ou 1080x1920.
+Les MOV HLG ou PQ avec métadonnées de couleur compatibles sont convertis en SDR
+Rec. 709. La préparation du premier aperçu peut prendre plusieurs minutes.
+La fermeture de Logixel libère le fichier temporaire. L’export utilise l’original.
+Les métadonnées dynamiques Dolby Vision ne sont pas conservées.
 Les chemins d'import et d'export sont locaux. Les rushes restent intacts.
 Cette édition de développement couvre le montage d'un segment. Les projets
-multipistes, les photos HEIC, le montage HDR et les effets suivent au plan V1.
+multipistes, les photos HEIC, la sortie HDR et les effets suivent au plan V1.

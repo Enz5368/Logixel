@@ -1,6 +1,12 @@
 # Logixel — configuration de distribution proposée
 
-État initial : aucune dépendance intégrée, aucun binaire distribué. Proposition pour une application propriétaire, à valider avant de fixer les binaires. Les versions exactes, empreintes, archives sources, licences des modules et lignes de compilation entreront dans third_party/dependencies.lock.json lors du bootstrap.
+## Paquet de développement 0.1
+
+Le paquet Windows x64 inclut les DLL de Qt 6.8.3 (Qt Base, Declarative, SVG), le runtime MinGW 13.1.0 du kit Qt, MLT 7.42.0 (API C, core et avformat), libiconv 1.19.1, dlfcn-win32 1.4.2 et les bibliothèques FFmpeg n8.1.4-18-g22b33bc196. Les paramètres du moteur figurent dans `scripts/build-mlt.ps1`. Les fichiers SPDX de Qt et les options FFmpeg sont copiés sous `licenses/` avec les notices. Le script de bootstrap référence le build daté du 13 décembre 2026. L’archive de développement téléchargée sous le nom latest avait pour SHA-256 `0406b07d83ae5c9450d2ee13251467359c23a0875b79b11cd112c7d318ebcd51`.
+
+Le build FFmpeg active la version 3 de la LGPL et OpenH264. La commande d’export utilise le codeur logiciel libopenh264, puis AAC s’il existe une piste son. Le paquet n’active ni --enable-gpl ni --enable-nonfree. Préparer les sources correspondantes des composants et vérifier les notices de toutes les dépendances transitives et les conditions applicables aux codecs avant diffusion publique.
+
+## Options étudiées pour la V1
 
 | Composant | Usage et mode proposé | Contrôle pour le One Dir |
 |---|---|---|

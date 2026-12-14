@@ -13,6 +13,9 @@
 static QString tool(const QString &name) {
     return QCoreApplication::applicationDirPath() + "/" + name + ".exe";
 }
+static const QString toneMap = QStringLiteral(
+    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=709,"
+    "tonemap=tonemap=mobius:desat=2,zscale=t=709:m=709:r=limited,format=yuv420p,");
 Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
     timer.setInterval(33);
     timer.setTimerType(Qt::PreciseTimer);
@@ -24,6 +27,18 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
     });
     connect(&encoder,&QProcess::readyReadStandardError,this,[this] {
         diagnostics=(diagnostics+encoder.readAllStandardError()).right(2000);
+    });
+    connect(&encoder,&QProcess::readyReadStandardOutput,this,[this] {
+        while (encoder.canReadLine()) {
+            const auto line=encoder.readLine().trimmed();
+            if (line.startsWith("frame=") && busy()) {
+                const int length=preparing()?pendingFrames:end-start;
+                if (length<=0) continue;
+                const int percent=std::clamp(int(100.0*line.mid(6).toInt()/length),0,99);
+                message=QString(preparing()?"Aperçu HDR vers SDR · %1 %":"Export en cours · %1 %").arg(percent);
+                emit changed();
+            }
+        }
     });
     connect(&encoder,&QProcess::finished,this,[this](int code,QProcess::ExitStatus state) {
         finish(code==0 && state==QProcess::NormalExit && !cancelled);
@@ -64,6 +79,23 @@ bool Editor::open(const QUrl &url) {
     for (const auto side:video["side_data_list"].toArray())
         if (std::abs(side.toObject()["rotation"].toInt())%180==90) std::swap(w,h);
     if (w<=0 || h<=0) {error("Dimensions vidéo invalides."); return false;}
+    const auto transfer=video["color_transfer"].toString();
+    const auto codec=video["codec_name"].toString().toUpper();
+    if (transfer!="smpte2084" && transfer!="arib-std-b67") return loadVideo(path,path,w,h,codec);
+    if (!proxyDir.isValid()) {error("Stockage temporaire indisponible."); return false;}
+    pendingSource=path;
+    pendingWidth=w; pendingHeight=h; pendingCodec=codec;
+    pendingFrames=qRound(video["duration"].toString().toDouble()*30);
+    temporary=proxyDir.filePath(QUuid::createUuid().toString(QUuid::WithoutBraces)+".mp4");
+    cancelled=false; diagnostics.clear();
+    message="Préparation de l’aperçu HDR vers SDR…";
+    encoder.start(tool("ffmpeg"),{"-hide_banner","-v","error","-nostdin","-progress","pipe:1",
+        "-i",path,"-map","0:v:0","-map","0:a:0?","-vf",
+        "fps=30,"+toneMap+"scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+        "-c:v","libopenh264","-b:v","3M","-c:a","aac","-ar","48000",temporary});
+    emit changed(); return true;
+}
+bool Editor::loadVideo(const QString &path,const QString &original,int w,int h,const QString &codec) {
     auto nextProfile=mlt_profile_init("atsc_1080p_30");
     if (!nextProfile) {error("Profil MLT introuvable."); return false;}
     double scale=std::min(1.0,720.0/std::max(w,h));
@@ -79,11 +111,13 @@ bool Editor::open(const QUrl &url) {
     if (producer) mlt_producer_close(producer);
     if (profile) mlt_profile_close(profile);
     producer=next; profile=nextProfile; frames=mlt_producer_get_length(producer);
-    const auto transfer=video["color_transfer"].toString();
-    hdr=transfer=="smpte2084" || transfer=="arib-std-b67";
-    source=path; pos=start=0; end=frames;
-    detail=QString("%1 × %2   ·   %3").arg(w).arg(h).arg(video["codec_name"].toString().toUpper());
-    message=hdr ? "Source HDR · export SDR indisponible dans cette version." : "Média prêt";
+    if (!proxy.isEmpty()) QFile::remove(proxy);
+    hdr=path!=original;
+    proxy=hdr?path:QString();
+    source=original; pos=start=0; end=frames;
+    detail=QString("%1 × %2   ·   %3").arg(w).arg(h).arg(codec);
+    if (hdr) detail+=" · HDR";
+    message=hdr ? "Aperçu et export en SDR · Rec. 709" : "Média prêt";
     picture={}; const bool ok=showFrame(false); emit changed(); return ok;
 }
 bool Editor::showFrame(bool sound) {
@@ -150,22 +184,33 @@ void Editor::mark(bool entry) {
 }
 bool Editor::render(const QUrl &destination) {
     if (!producer || busy()) return false;
-    if (hdr) {error("Export HDR à qualifier. Utilisez un clip SDR pour cette version."); return false;}
     stop();
     target=destination.toLocalFile();
     if(!target.endsWith(".mp4",Qt::CaseInsensitive)) target+=".mp4";
     if(QFileInfo::exists(target)) {error("Choisissez un nouveau nom pour l’export."); return false;}
     temporary=QFileInfo(target).dir().filePath(".logixel-"+QUuid::createUuid().toString(QUuid::WithoutBraces)+".mp4");
     cancelled=false; diagnostics.clear(); message="Export en cours…";
-    QStringList args={"-hide_banner","-v","error","-nostdin","-ss",QString::number(start/30.0,'f',8),
+    QStringList args={"-hide_banner","-v","error","-nostdin","-progress","pipe:1","-ss",QString::number(start/30.0,'f',8),
         "-i",source,"-t",QString::number((end-start)/30.0,'f',8),"-map","0:v:0","-map","0:a:0?",
-        "-vf","fps=30,scale=w='if(gte(iw,ih),1920,1080)':h='if(gte(iw,ih),1080,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
-        "-pix_fmt","yuv420p","-c:v","libopenh264","-b:v","8M","-c:a","aac","-b:a","192k","-movflags","+faststart",temporary};
+        "-vf","fps=30,"+(hdr?toneMap:QString())+"scale=w='if(gte(iw,ih),1920,1080)':h='if(gte(iw,ih),1080,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+        "-pix_fmt","yuv420p","-c:v","libopenh264","-b:v","8M","-c:a","aac","-b:a","192k","-movflags","+faststart"};
+    if (hdr) args << "-color_primaries" << "bt709" << "-color_trc" << "bt709" << "-colorspace" << "bt709";
+    args << temporary;
     encoder.start(tool("ffmpeg"),args); emit changed(); return true;
 }
 void Editor::cancel() {if (busy()) {cancelled=true; encoder.kill();}}
 void Editor::finish(bool ok) {
     if (!busy()) return;
+    if (preparing()) {
+        const QString path=temporary;
+        const QString original=pendingSource;
+        temporary.clear(); pendingSource.clear();
+        if (ok) ok=loadVideo(path,original,pendingWidth,pendingHeight,pendingCodec);
+        else message=cancelled?"Import annulé.":"Conversion HDR impossible. "+QString::fromUtf8(diagnostics).right(240);
+        if (!ok) QFile::remove(path);
+        emit changed(); emit prepared(ok);
+        return;
+    }
     ok=ok && QFile::rename(temporary,target);
     if (!ok) QFile::remove(temporary);
     temporary.clear();
