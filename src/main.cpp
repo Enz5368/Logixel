@@ -45,6 +45,10 @@ int main(int argc,char **argv) {
         engine.load(QUrl("qrc:/ui/Main.qml"));
         if (engine.rootObjects().isEmpty()) return 3;
         const auto args=app.arguments();
+        if (args.size()==3 && args[1]=="--project") {
+            auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
+            QTimer::singleShot(0,editor,[editor,args]{editor->loadProject(args[2]);});
+        }
         if ((args.size()==3 || args.size()==4) && args[1]=="--test-window") {
             auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
@@ -57,6 +61,25 @@ int main(int argc,char **argv) {
                 app.exit(window && window->grabWindow().save(args[2]) ? 0 : 8);
             });
 #ifdef LOGIXEL_UI_TESTS
+        } else if (args.size()==4 && args[1]=="--test-4k") {
+            auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
+            auto url=QUrl::fromLocalFile(args[2]);
+            if (!editor->importSource(url) || !editor->insertSource(url,0,0)) return 33;
+            editor->trimClip(true,0,false,30-editor->count());
+            QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){if(!ok) qWarning()<<editor->property("status"); app.exit(ok?0:34);});
+            if (!editor->render(QUrl::fromLocalFile(args[3]),true,3840,2160,60,35)) return 35;
+        } else if (args.size()==3 && args[1]=="--test-speech") {
+            auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
+            auto url=QUrl::fromLocalFile(args[2]);
+            if (!editor->importSource(url) || !editor->placeSource(url,0)) return 31;
+            QObject::connect(editor,&Editor::changed,&app,[&app,editor]{
+                if (!editor->property("captions").toList().isEmpty()) {
+                    qInfo()<<editor->property("captions").toList().first().toMap()["text"].toString();
+                    app.exit(0);
+                }
+            });
+            QTimer::singleShot(0,editor,&Editor::transcribe);
+            QTimer::singleShot(60000,&app,[&app,editor]{qWarning()<<editor->property("status");app.exit(32);});
         } else if (args.size()==4 && args[1]=="--test-library-drop") {
             auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
             auto *editor=window->findChild<Editor*>("editor");
@@ -72,6 +95,25 @@ int main(int argc,char **argv) {
                 const auto clips=editor->visualTracks();
                 if (clips.size()!=1 || std::abs(clips.first().toMap()["offset"].toInt()-300)>1) {app.exit(21);return;}
                 editor->moveTrack(true,0,360);
+                const int originalLength=editor->visualTracks().first().toMap()["frames"].toInt();
+                editor->insertSource(QUrl::fromLocalFile(args[2]),390,0);
+                if (editor->visualTracks().size()!=3 || editor->count()!=360+2*originalLength) {app.exit(28);return;}
+                editor->undoEdit(false);
+                if (editor->visualTracks().size()!=1 || editor->count()!=360+originalLength) {app.exit(29);return;}
+                editor->detachAudio(0);
+                editor->trimClip(true,0,false,-10);
+                editor->undoEdit(false);
+                if (editor->audioTracks().size()!=1 || editor->visualTracks().first().toMap()["audio"].toBool()) {app.exit(25);return;}
+                editor->transformClip(0,.35,.55,75,15,85,5);
+                editor->setCaption(-1,"Montage Logixel",30,60,false);
+                editor->fadeClip(true,0,15);
+                const QString project=args[3]+".logixel";
+                if (!editor->saveProject(QUrl::fromLocalFile(project),true)) {app.exit(26);return;}
+                Editor restored;
+                if (!restored.loadProject(project) || restored.count()!=editor->count() ||
+                    restored.audioTracks().size()!=1 || restored.visualTracks().size()!=1 ||
+                    restored.property("captions").toList().size()!=1 ||
+                    restored.visualTracks().first().toMap()["rotation"].toInt()!=15) {app.exit(27);return;}
                 if (editor->visualTracks().first().toMap()["offset"].toInt()!=360) {app.exit(22);return;}
                 QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){
                     if (!ok) qWarning()<<editor->property("status");

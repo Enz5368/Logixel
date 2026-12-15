@@ -43,6 +43,10 @@ def pages(source, scratch):
                     bitmap.close()
                 finally:
                     page.close()
+    elif source.suffix.lower() in {".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".rw2"}:
+        import rawpy
+        with rawpy.imread(str(source)) as raw:
+            yield Image.fromarray(raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8))
     else:
         pillow_heif.register_heif_opener()
         with Image.open(source) as image:
@@ -72,5 +76,66 @@ def convert(source, output, ffmpeg):
                 raise RuntimeError("Encodage des pages impossible.")
 
 
+def cutout(source, output, ffmpeg, model, width, height):
+    import numpy as np
+    import onnxruntime as ort
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 4
+    session = ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
+    size = int(width), int(height)
+    w, h = size
+    read = [ffmpeg, "-nostdin", "-v", "error", "-i", source, "-map", "0:v:0",
+            "-vf", f"fps=30,scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    write = [ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}",
+             "-framerate", "30", "-i", "-", "-i", source, "-map", "0:v", "-map", "1:a:0?",
+             "-c:v", "qtrle", "-pix_fmt", "argb", "-c:a", "aac", output]
+    with subprocess.Popen(read, stdout=subprocess.PIPE) as decoder, subprocess.Popen(write, stdin=subprocess.PIPE) as encoder:
+        try:
+            while data := decoder.stdout.read(w*h*3):
+                image = Image.frombytes("RGB", size, data)
+                sample = np.asarray(image.resize((320, 320), Image.Resampling.BILINEAR), dtype=np.float32)
+                sample /= max(1.0, float(sample.max()))
+                sample = (sample - np.array([.485,.456,.406], dtype=np.float32)) / np.array([.229,.224,.225], dtype=np.float32)
+                mask = session.run(None, {session.get_inputs()[0].name:sample.transpose(2,0,1)[None]})[0].squeeze()
+                mask = (mask-mask.min()) / max(1e-6,float(np.ptp(mask)))
+                image.putalpha(Image.fromarray((mask*255).astype("uint8")).resize(size, Image.Resampling.BILINEAR))
+                encoder.stdin.write(image.tobytes())
+        finally:
+            decoder.stdout.close()
+            encoder.stdin.close()
+        if decoder.wait() or encoder.wait():
+            raise RuntimeError("Échec du détourage.")
+
+
+def animate(source, output):
+    import shutil
+    import time
+    import win32com.client
+    with tempfile.TemporaryDirectory() as work:
+        local = Path(work) / Path(source).name
+        shutil.copyfile(source,local)
+        app = win32com.client.DispatchEx("PowerPoint.Application")
+        previous = app.AutomationSecurity
+        try:
+            app.AutomationSecurity = 3
+            deck = app.Presentations.Open(str(local), ReadOnly=True, WithWindow=False)
+            try:
+                deck.CreateVideo(str(Path(output).resolve()), True, 5, 1080, 30, 85)
+                deadline = time.monotonic()+3600
+                while int(deck.CreateVideoStatus) in (0,1,2) and time.monotonic()<deadline:
+                    time.sleep(.5)
+                if int(deck.CreateVideoStatus)!=3:
+                    raise RuntimeError("PowerPoint n’a pas terminé le rendu animé.")
+            finally:
+                deck.Close()
+        finally:
+            app.AutomationSecurity = previous
+
+
 if __name__ == "__main__":
-    convert(Path(sys.argv[1]), sys.argv[2], sys.argv[3])
+    if sys.argv[1] == "--cutout":
+        cutout(*sys.argv[2:])
+    elif sys.argv[1] == "--animate":
+        animate(*sys.argv[2:])
+    else:
+        convert(Path(sys.argv[1]), sys.argv[2], sys.argv[3])

@@ -7,12 +7,17 @@
 #include <QJsonObject>
 #include <QPainter>
 #include <QUuid>
+#include <QRegularExpression>
 #include <cmath>
 #include <algorithm>
 #include <array>
 
 static QString tool(const QString &name) {
     return QDir(qEnvironmentVariable("LOGIXEL_FFMPEG_BIN", QCoreApplication::applicationDirPath())).filePath(name + ".exe");
+}
+static double envelope(int frame,int length,int fade) {
+    if (!fade) return 1.;
+    return std::clamp(std::min(frame,length-frame)/double(fade),0.,1.);
 }
 static const QString toneMap = QStringLiteral(
     "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=709,"
@@ -31,6 +36,35 @@ static QImage readLayer(mlt_producer reader,mlt_profile profile,int frameNumber)
     return result;
 }
 Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
+    connect(&speech,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
+        const auto srt=speechWav+".srt";
+        QFile::remove(speechWav); speechWav.clear();
+        if (code==0 && status==QProcess::NormalExit && importSrt(QUrl::fromLocalFile(srt)))
+            message="Sous-titres automatiques ajoutés.";
+        else message=cancelled?"Transcription annulée.":"Aucun sous-titre généré.";
+        QFile::remove(srt); emit changed();
+    });
+    connect(&speech,&QProcess::errorOccurred,this,[this](QProcess::ProcessError e){
+        if (e==QProcess::FailedToStart) {QFile::remove(speechWav); speechWav.clear();error("Moteur de transcription indisponible.");}
+    });
+    connect(&recorder,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
+        if (code==0 && status==QProcess::NormalExit && QFile::rename(captureTemp,captureTarget)) {
+            if (!busy()) importSource(QUrl::fromLocalFile(captureTarget));
+            message="Capture enregistrée · "+captureTarget;
+        } else {
+            message="Capture interrompue : "+QString::fromUtf8(recorder.readAllStandardError()).right(320);
+            if (!QFileInfo::exists(captureTarget) && QFileInfo(captureTemp).size()>0) message+=" · "+captureTemp;
+            else QFile::remove(captureTemp);
+        }
+        emit changed();
+    });
+    connect(&recorder,&QProcess::errorOccurred,this,[this](QProcess::ProcessError e){
+        if (e==QProcess::FailedToStart) error("Impossible de lancer l’enregistreur.");
+    });
+    autosave.setSingleShot(true);
+    connect(&autosave,&QTimer::timeout,this,[this]{
+        if (!recoveryFile.isEmpty() && !restoring && !busy()) saveProject(QUrl::fromLocalFile(recoveryFile));
+    });
     timer.setInterval(33);
     timer.setTimerType(Qt::PreciseTimer);
     connect(&timer,&QTimer::timeout,this,[this] {
@@ -70,6 +104,12 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
 }
 Editor::~Editor() {
     stop();
+    speech.disconnect(this);
+    if (speech.state()!=QProcess::NotRunning) {speech.kill();speech.waitForFinished();}
+    if (recording()) {
+        recorder.disconnect(this); recorder.write("q\n");
+        if (recorder.waitForFinished(8000) && recorder.exitCode()==0) QFile::rename(captureTemp,captureTarget);
+    }
     for (auto *job : findChildren<QProcess*>(QString(),Qt::FindDirectChildrenOnly)) {
         job->disconnect(this);
         if (job->state()!=QProcess::NotRunning) { job->kill(); job->waitForFinished(); }
@@ -90,13 +130,45 @@ void Editor::paint(QPainter *p) {
     p->setRenderHint(QPainter::SmoothPixmapTransform); p->drawImage(dest,picture);
 }
 QString Editor::name() const {return QFileInfo(source).fileName();}
+QVariantMap Editor::captureDevices() const {
+    QProcess probe;
+    probe.start(tool("ffmpeg"),{"-hide_banner","-list_devices","true","-f","dshow","-i","dummy"});
+    probe.waitForFinished(4000);
+    const auto report=QString::fromUtf8(probe.readAllStandardError());
+    QRegularExpression pattern("\"([^\"\\r\\n]+)\" \\((video|audio)\\)");
+    auto matches=pattern.globalMatch(report);
+    QStringList cameras,mics;
+    while (matches.hasNext()) {auto m=matches.next(); (m.captured(2)=="video"?cameras:mics)<<m.captured(1);}
+    return {{"cameras",cameras},{"mics",mics}};
+}
+bool Editor::record(const QString &mode,const QString &camera,const QString &micro,const QUrl &url) {
+    if (recording() || busy() || !url.isLocalFile()) return false;
+    const bool voice=mode=="Voix off", webcam=mode=="Webcam";
+    if ((voice && micro.isEmpty()) || (webcam && camera.isEmpty())) {error("Sélectionnez un périphérique."); return false;}
+    captureTarget=url.toLocalFile();
+    QString suffix=voice?".wav":".mp4";
+    if (!captureTarget.endsWith(suffix,Qt::CaseInsensitive)) captureTarget+=suffix;
+    if (QFileInfo::exists(captureTarget)) {error("Choisissez un nouveau nom pour la capture.");return false;}
+    captureTemp=QFileInfo(captureTarget).dir().filePath(".capture-"+QUuid::createUuid().toString()+suffix);
+    QStringList args={"-hide_banner","-loglevel","error"};
+    if (webcam) args<<"-f"<<"dshow"<<"-i"<<"video="+camera;
+    else if (!voice) args<<"-f"<<"gdigrab"<<"-framerate"<<"30"<<"-i"<<"desktop";
+    if (!micro.isEmpty()) args<<"-f"<<"dshow"<<"-i"<<"audio="+micro;
+    if (!voice) args<<"-vf"<<"scale=trunc(iw/2)*2:trunc(ih/2)*2"<<"-pix_fmt"<<"yuv420p"<<"-c:v"<<"libopenh264"<<"-b:v"<<"8M";
+    args<<"-c:a"<<(voice?"pcm_s16le":"aac")<<captureTemp;
+    recorder.start(tool("ffmpeg"),args);
+    message="Enregistrement en cours"; emit changed(); return true;
+}
+void Editor::finishRecording() {
+    if (recording()) {recorder.write("q\n"); message="Finalisation de la capture…"; emit changed();}
+}
 void Editor::error(const QString &text) {message=text; emit changed();}
 bool Editor::open(const QUrl &url) {
     if (busy()) return false;
     if (!cataloguing) stop();
     const auto path=url.toLocalFile();
     pendingDocument = false;
-    static const QStringList visuals = QString("jpg jpeg png bmp webp tif tiff heic heif avif gif ico pdf ppt pptx pps ppsx odp").split(' ');
+    static const QStringList visuals = QString("jpg jpeg png bmp webp tif tiff heic heif avif gif ico pdf ppt pptx pps ppsx odp dng cr2 cr3 nef arw raf rw2").split(' ');
     if (visuals.contains(QFileInfo(path).suffix().toLower())) {
         pendingDocument = true;
         pendingWidth=1920; pendingHeight=1080;
@@ -175,6 +247,16 @@ bool Editor::loadVideo(const QString &path,const QString &original,int w,int h,c
         remember(original,thumb);
         auto item=library.last().toMap();
         item["frames"]=mlt_producer_get_length(next);
+        const QString ext=QFileInfo(original).suffix().toLower();
+        if (QStringList{"pdf","ppt","pptx","pps","ppsx","odp"}.contains(ext)) {
+            QVariantList pages;
+            for (int n=0;n<mlt_producer_get_length(next);n+=150) {
+                QString file=proxyDir.filePath(QUuid::createUuid().toString()+".jpg");
+                readLayer(next,nextProfile,n).scaled(160,90,Qt::KeepAspectRatio).save(file);
+                pages<<QUrl::fromLocalFile(file);
+            }
+            item["pages"]=pages;
+        }
         library.last()=item;
         assets.insert(original,{path,codec,w,h,audio,soundOnly,document});
         mlt_producer_close(next); mlt_profile_close(nextProfile);
@@ -191,6 +273,7 @@ bool Editor::loadVideo(const QString &path,const QString &original,int w,int h,c
         firstImage.scaled(160,90,Qt::KeepAspectRatio).save(file);
         layers.append({path,QFileInfo(original).fileName(),nextProfile,next,mlt_producer_get_length(next),pos,audio,QUrl::fromLocalFile(file)});
         layers.last().original=original;
+        layers.last().lane=layers.size()>1?layers[layers.size()-2].lane+1:0;
         if (audio) prepareWave(original);
         remember(original,QUrl::fromLocalFile(file));
         updateDuration(); showFrame(false);
@@ -247,6 +330,13 @@ bool Editor::placeSource(const QUrl &url,int frame) {
     const QString original=url.toLocalFile();
     if (busy() || !assets.contains(original)) return false;
     const auto a=assets.value(original);
+    checkpoint();
+    if (!ensureCanvas()) return false;
+    stop(); pos=std::max(0,frame);
+    if (a.soundOnly) return addAudio(original);
+    return loadVideo(a.path,original,a.w,a.h,a.codec,a.audio,false,a.document);
+}
+bool Editor::ensureCanvas() {
     if (!producer) {
         profile=mlt_profile_init("atsc_1080p_30");
         if (!profile) return false;
@@ -256,9 +346,7 @@ bool Editor::placeSource(const QUrl &url,int frame) {
         boundaries={0}; ranges={{0,0}};
         detail="Montage multipiste";
     }
-    stop(); pos=std::max(0,frame);
-    if (a.soundOnly) return addAudio(original);
-    return loadVideo(a.path,original,a.w,a.h,a.codec,a.audio,false,a.document);
+    return true;
 }
 QVariantList Editor::audioTracks() const {
     QVariantList tracks;
@@ -270,12 +358,14 @@ QVariantList Editor::visualTracks() const {
     QVariantList tracks;
     for (const auto &l : layers)
         tracks << QVariantMap{{"name",l.name},{"frames",l.length},{"offset",l.offset},{"thumb",l.thumb},{"audio",l.audio},
-                              {"wave",waves.value(l.original)},{"in",l.in},{"sourceFrames",mlt_producer_get_length(l.reader)}};
+                              {"wave",waves.value(l.original)},{"in",l.in},{"sourceFrames",mlt_producer_get_length(l.reader)},{"aspect",double(l.profile->width)/l.profile->height},
+                              {"x",l.x},{"y",l.y},{"size",l.size},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane}};
     return tracks;
 }
 void Editor::moveTrack(bool visual,int index,int frame) {
     if (busy() || index<0 || index>=(visual?layers.size():sounds.size())) return;
     stop();
+    checkpoint();
     (visual?layers[index].offset:sounds[index].offset)=std::max(frame,0);
     updateDuration();
     showFrame(false); emit mediaChanged(); emit changed();
@@ -284,6 +374,7 @@ void Editor::updateDuration() {
     int total=baseFrames;
     for (const auto &s : sounds) total=std::max(total,s.offset+s.length);
     for (const auto &l : layers) total=std::max(total,l.offset+l.length);
+    for (const auto &c:captions) {auto m=c.toMap(); total=std::max(total,m["at"].toInt()+m["length"].toInt());}
     if (ranges.isEmpty() || frames==total) return;
     // Keep explicit cuts selectable if their supporting overlay is shortened.
     if (baseFrames || boundaries.size()>1) total=std::max(total,boundaries.last()+1);
@@ -304,6 +395,7 @@ void Editor::splitVisual(int index,int frame) {
     right.reader=mlt_factory_producer(right.profile,"loader",right.path.toUtf8().constData());
     if (!right.reader) {mlt_profile_close(right.profile); return;}
     right.in+=distance; right.length-=distance; right.offset=frame;
+    checkpoint();
     layers[index].length=distance;
     layers.insert(index+1,right);
     seek(frame); emit mediaChanged();
@@ -311,6 +403,7 @@ void Editor::splitVisual(int index,int frame) {
 void Editor::removeVisual(int index) {
     if (busy() || index<0 || index>=layers.size()) return;
     stop();
+    checkpoint();
     const auto l=layers.takeAt(index);
     mlt_producer_close(l.reader); mlt_profile_close(l.profile);
     updateDuration();
@@ -325,6 +418,7 @@ void Editor::splitPreview() {
 }
 void Editor::adjustTrack(bool visual,int index,int percentage) {
     if (busy() || index<0 || index>=(visual?layers.size():sounds.size())) return;
+    checkpoint();
     if (visual) layers[index].size=std::clamp(percentage,10,100);
     else sounds[index].gain=std::clamp(percentage,0,200);
     showFrame(false); emit changed();
@@ -346,6 +440,7 @@ bool Editor::addAudio(const QString &path) {
 }
 void Editor::removeAudio(int index) {
     if (busy() || index<0 || index>=sounds.size()) return;
+    checkpoint();
     stop();
     mlt_producer_close(sounds.takeAt(index).reader);
     updateDuration();
@@ -387,10 +482,23 @@ bool Editor::showFrame(bool sound) {
         for (const auto &l : layers) {
             const int local=pos-l.offset;
             if (local<0 || local>=l.length) continue;
-            auto image=readLayer(l.reader,l.profile,local+l.in);
-            QSize targetSize=image.size().scaled(picture.size()* (l.size/100.0),Qt::KeepAspectRatio);
-            QRect dest(QPoint(),targetSize); dest.moveCenter(picture.rect().center());
-            QPainter painter(&picture); painter.drawImage(dest,image);
+            auto image=readLayer(l.reader,l.profile,std::min(local+l.in,mlt_producer_get_length(l.reader)-1));
+            int dx=image.width()*l.crop/200,dy=image.height()*l.crop/200;
+            QRect sourceRect=image.rect().adjusted(dx,dy,-dx,-dy);
+            QSize targetSize=sourceRect.size().scaled(picture.size()* (l.size/100.0),Qt::KeepAspectRatio);
+            QPainter painter(&picture);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.translate(picture.width()*l.x,picture.height()*l.y); painter.rotate(l.rotation);
+            painter.setOpacity(l.opacity/100.*envelope(local,l.length,l.fade));
+            painter.drawImage(QRect(-targetSize.width()/2,-targetSize.height()/2,targetSize.width(),targetSize.height()),image,sourceRect);
+        }
+    }
+    if (!picture.isNull() && !captions.isEmpty()) {
+        QPainter painter(&picture);
+        for (auto v:captions) {
+            auto c=v.toMap(); int local=pos-c["at"].toInt();
+            if (local>=0 && local<c["length"].toInt())
+                painter.drawImage(picture.rect(),captionImages.value(captionFile(c)));
         }
     }
     if (sound && device) sendAudio(frame);
@@ -419,8 +527,8 @@ void Editor::sendAudio(mlt_frame frame) {
             mixFrame(input,gain); mlt_frame_close(input);
         }
     };
-    for (const auto &s : sounds) mixReader(s.reader,s.length,s.offset,0,s.gain);
-    for (const auto &l : layers) if (l.audio) mixReader(l.reader,l.length,l.offset,l.in);
+    for (const auto &s : sounds) mixReader(s.reader,s.length,s.offset,s.in,qRound(s.gain*envelope(pos-s.offset,s.length,s.fade)));
+    for (const auto &l : layers) if (l.audio) mixReader(l.reader,l.length,l.offset,l.in,qRound(100*envelope(pos-l.offset,l.length,l.fade)));
     auto &chunk=packets.emplace_back();
     chunk.bytes.resize(6400);
     auto output=reinterpret_cast<qint16*>(chunk.bytes.data());
@@ -491,13 +599,18 @@ void Editor::splitAt(int frame) {
     emit segmentsChanged();
     emit changed();
 }
-bool Editor::render(const QUrl &destination,bool full) {
+bool Editor::render(const QUrl &destination,bool full,int width,int height,int fps,int mbps) {
     if (!producer || busy()) return false;
     stop();
     target=destination.toLocalFile();
-    if(!target.endsWith(".mp4",Qt::CaseInsensitive)) target+=".mp4";
+    const bool gif=target.endsWith(".gif",Qt::CaseInsensitive);
+    const bool wav=target.endsWith(".wav",Qt::CaseInsensitive);
+    if(!gif && !wav && !target.endsWith(".mp4",Qt::CaseInsensitive)) target+=".mp4";
+    if (width<0 || height<0 || width>4096 || height>4096 || width%2 || height%2 || fps<1 || fps>60 || mbps<1 || mbps>100) {
+        error("Dimensions, cadence ou débit incorrects."); return false;
+    }
     if(QFileInfo::exists(target)) {error("Choisissez un nouveau nom pour l’export."); return false;}
-    temporary=QFileInfo(target).dir().filePath(".logixel-"+QUuid::createUuid().toString(QUuid::WithoutBraces)+".mp4");
+    temporary=QFileInfo(target).dir().filePath(".logixel-"+QUuid::createUuid().toString(QUuid::WithoutBraces)+"."+QFileInfo(target).suffix());
     cancelled=false; diagnostics.clear(); message="Export en cours…";
     const int start=full?0:this->start;
     const int end=full?frames:this->end;
@@ -505,7 +618,7 @@ bool Editor::render(const QUrl &destination,bool full) {
     const QString seekTime=QString::number(start/30.0,'f',8);
     QStringList args={"-hide_banner","-v","error","-nostdin","-progress","pipe:1"};
     if (!exportSource.isEmpty()) args << "-ss" << seekTime << "-i" << exportSource;
-    QStringList inputs,filters;
+    QStringList inputs,filters,audioFilters;
     if (linkedAudio && start<baseFrames) inputs << "0:a:0";
     int inputIndex=exportSource.isEmpty()?0:1;
     auto addInput=[&](const QString &path,int offset,int in=0,int duration=-1) {
@@ -515,17 +628,23 @@ bool Editor::render(const QUrl &destination,bool full) {
         args << "-i" << path;
         return inputIndex++;
     };
-    auto addSound=[&](int index,int offset,int gain=100) {
+    auto addSound=[&](int index,int offset,int gain=100,int fade=0,int length=0) {
         QString label=QString::number(index)+":a:0";
+        if (fade) {
+            const int skip=std::max(0,start-offset);
+            QString out="fade"+QString::number(index);
+            audioFilters<<QString("[%1]volume='min(1,max(0,min((t*30+%2)/%3,(%4-t*30-%2)/%3)))':eval=frame[%5]").arg(label).arg(skip).arg(fade).arg(length).arg(out);
+            label=out;
+        }
         if (offset>start || gain!=100) {
             QString delayed="delay"+QString::number(index);
-            filters << QString("[%1]volume=%4,aresample=48000,adelay=%2S:all=1[%3]").arg(label).arg(qint64(std::max(0,offset-start))*1600).arg(delayed).arg(gain/100.0);
+            audioFilters << QString("[%1]volume=%4,aresample=48000,adelay=%2S:all=1[%3]").arg(label).arg(qint64(std::max(0,offset-start))*1600).arg(delayed).arg(gain/100.0);
             label=delayed;
         }
         inputs << label;
     };
     for (const auto &s : sounds)
-        if (s.offset<end && s.offset+s.length>start) addSound(addInput(s.path,s.offset),s.offset,s.gain);
+        if (s.offset<end && s.offset+s.length>start) addSound(addInput(s.path,s.offset,s.in,s.length),s.offset,s.gain,s.fade,s.length);
     QString videoMap="0:v:0";
     if (audioOnly || start>=baseFrames) {
         args << "-f" << "lavfi" << "-i" << QString("color=black:s=%1x%2:r=30").arg(profile->width).arg(profile->height);
@@ -540,27 +659,103 @@ bool Editor::render(const QUrl &destination,bool full) {
     QString composite="base";
     for (const auto &l : layers) {
         if (l.offset>=end || l.offset+l.length<=start) continue;
-        const int idx=addInput(l.path,l.offset,l.in,l.length);
+        const int sourceFrames=mlt_producer_get_length(l.reader);
+        const int sourceStart=std::min(sourceFrames-1,l.in+std::max(0,start-l.offset));
+        const int idx=inputIndex++;
+        const int duration=std::min(end,l.offset+l.length)-std::max(start,l.offset);
+        args << "-ss" << QString::number(sourceStart/30.,'f',8) << "-t" << QString::number(duration/30.,'f',8) << "-i" << l.path;
         const int delay=std::max(0,l.offset-start);
         const QString layerScale=QString("scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1")
             .arg(std::max(2,2*(w*l.size/200))).arg(std::max(2,2*(h*l.size/200)));
-        filters << QString("[%1:v:0]fps=30,%2,setpts=PTS-STARTPTS+%3/(30*TB)[layer%1]").arg(idx).arg(layerScale).arg(delay);
+        QString geometry;
+        if (l.crop) geometry=QString("crop=iw*%1:ih*%1,").arg(1.-l.crop/100.);
+        geometry+=layerScale;
+        if (l.rotation || l.opacity!=100) {
+            geometry+=QString(",format=rgba,colorchannelmixer=aa=%1").arg(l.opacity/100.);
+            if (l.rotation) geometry+=QString(",rotate=%1*PI/180:ow=rotw(%1*PI/180):oh=roth(%1*PI/180):c=none").arg(l.rotation);
+        }
+        QString fadeFilter;
+        if (l.fade) fadeFilter=QString("format=rgba,setpts=PTS-STARTPTS+%1/TB,fade=t=in:st=0:d=%2:alpha=1,fade=t=out:st=%3:d=%2:alpha=1,")
+            .arg(std::max(0,start-l.offset)/30.).arg(l.fade/30.).arg((l.length-l.fade)/30.);
+        filters << QString("[%1:v:0]fps=30,%2,tpad=stop_mode=clone:stop_duration=%4,trim=end_frame=%5,%6setpts=PTS-STARTPTS+%3/(30*TB)[layer%1]").arg(idx).arg(geometry).arg(delay).arg(std::max(0,duration-sourceFrames+sourceStart)/30.,0,'f',8).arg(duration).arg(fadeFilter);
         QString next="comp"+QString::number(idx);
-        filters << QString("[%1][layer%2]overlay=(W-w)/2:(H-h)/2:eof_action=pass:enable='gte(n,%3)'[%4]").arg(composite).arg(idx).arg(delay).arg(next);
+        filters << QString("[%1][layer%2]overlay=W*%5-w/2:H*%6-h/2:eof_action=pass:enable='gte(n,%3)'[%4]").arg(composite).arg(idx).arg(delay).arg(next).arg(l.x).arg(l.y);
         composite=next;
-        if (l.audio) addSound(idx,l.offset);
+        if (l.audio) addSound(idx,l.offset,100,l.fade,l.length);
     }
-    if (!inputs.isEmpty())
-        filters << "["+inputs.join("][")+"]amix=inputs="+QString::number(inputs.size())+":normalize=0[mix]";
-    args << "-filter_complex" << filters.join(';') << "-map" << "["+composite+"]";
-    if (!inputs.isEmpty()) args << "-map" << "[mix]";
-    args << QStringList{"-t",QString::number((end-start)/30.0,'f',8),
-        "-pix_fmt","yuv420p","-c:v","libopenh264","-b:v","8M","-c:a","aac","-b:a","192k","-movflags","+faststart"};
+    if (!wav) for (auto v:captions) {
+        auto c=v.toMap(); int at=c["at"].toInt(),limit=at+c["length"].toInt();
+        if (at>=end || limit<=start) continue;
+        int idx=inputIndex++;
+        args << "-i" << captionFile(c);
+        filters << QString("[%1:v]scale=%2:%3,format=rgba[text%1]").arg(idx).arg(w).arg(h);
+        QString next="title"+QString::number(idx);
+        filters << QString("[%1][text%2]overlay=enable='between(n,%3,%4)'[%5]").arg(composite).arg(idx).arg(std::max(0,at-start)).arg(limit-start-1).arg(next);
+        composite=next;
+    }
+    if (wav) filters.clear();
+    else if (width && height) {
+        filters << QString("[%1]scale=%2:%3:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=%2:%3:(ow-iw)/2:(oh-ih)/2,setsar=1[out]").arg(composite).arg(width).arg(height);
+        composite="out";
+    }
+    if (!gif && !inputs.isEmpty()) {
+        filters << audioFilters << "["+inputs.join("][")+"]amix=inputs="+QString::number(inputs.size())+":normalize=0,apad[mix]";
+    } else if (wav) {temporary.clear(); error("La sélection ne contient aucun son."); return false;}
+    args << "-filter_complex" << filters.join(';');
+    if (!wav) args << "-map" << "["+composite+"]" << "-r" << QString::number(fps);
+    if (!gif && !inputs.isEmpty()) args << "-map" << "[mix]";
+    args << "-t" << QString::number((end-start)/30.0,'f',8);
+    if (wav) {
+        args << "-c:a" << "pcm_s16le";
+        if (!speechWav.isEmpty()) args << "-ar" << "16000" << "-ac" << "1";
+    }
+    else if (gif) args << "-loop" << "0";
+    else args << QStringList{"-pix_fmt","yuv420p","-c:v","libopenh264","-b:v",QString::number(mbps)+"M","-c:a","aac","-b:a","192k","-movflags","+faststart"};
     if (hdr) args << "-color_primaries" << "bt709" << "-color_trc" << "bt709" << "-colorspace" << "bt709";
     args << temporary;
     encoder.start(tool("ffmpeg"),args); emit changed(); return true;
 }
-void Editor::cancel() {if (busy()) {cancelled=true; encoder.kill();}}
+void Editor::cancel() {if (busy()) {cancelled=true; if (speech.state()!=QProcess::NotRunning) speech.kill(); else encoder.kill();}}
+void Editor::transcribe() {
+    if (busy() || !frames) return;
+    const auto dir=qEnvironmentVariable("LOGIXEL_SPEECH",QCoreApplication::applicationDirPath()+"/speech");
+    if (!QFileInfo::exists(dir+"/ggml-base.bin") || !QFileInfo::exists(dir+"/Release/whisper-cli.exe")) {
+        error("Installez le pack local de transcription.");return;
+    }
+    speechWav=proxyDir.filePath(QUuid::createUuid().toString()+".wav");
+    if (!render(QUrl::fromLocalFile(speechWav),true)) speechWav.clear();
+}
+void Editor::generateMedia(const QUrl &url,const QUrl &destination,bool animated) {
+    const auto key=url.toLocalFile();
+    if (busy() || !assets.contains(key) || !destination.isLocalFile()) return;
+    const auto asset=assets.value(key); const QString suffix=animated?".mp4":".mov";
+    target=destination.toLocalFile(); if (!target.endsWith(suffix,Qt::CaseInsensitive)) target+=suffix;
+    if (QFileInfo::exists(target)) {error("Choisissez un nouveau nom pour ce média.");return;}
+    temporary=QFileInfo(target).dir().filePath(".media-"+QUuid::createUuid().toString()+suffix);
+    QStringList args;
+    if (animated) args<<"--animate"<<key<<temporary;
+    else args<<"--cutout"<<asset.path<<temporary<<tool("ffmpeg")<<qEnvironmentVariable("LOGIXEL_MASK",QCoreApplication::applicationDirPath()+"/speech/u2netp.onnx")
+             <<QString::number(asset.w)<<QString::number(asset.h);
+    auto python=qEnvironmentVariable("LOGIXEL_PYTHON");
+    if (!python.isEmpty()) args.prepend(qEnvironmentVariable("LOGIXEL_IMPORT_VISUAL"));
+    generating=true; cancelled=false; diagnostics.clear();
+    message=animated?"Rendu des animations avec PowerPoint…":"Détourage local en cours…";
+    encoder.start(python.isEmpty()?QCoreApplication::applicationDirPath()+"/media-reader/media-reader.exe":python,args);
+    emit changed();
+}
+void Editor::effectMedia(const QUrl &url,const QUrl &destination,double speed,double saturation,double contrast) {
+    auto key=url.toLocalFile();
+    if (busy() || !assets.contains(key) || !destination.isLocalFile()) return;
+    speed=std::clamp(speed,.25,4.); contrast=std::clamp(contrast,.5,2.); saturation=std::clamp(saturation,0.,2.);
+    target=destination.toLocalFile(); if (!target.endsWith(".mp4",Qt::CaseInsensitive)) target+=".mp4";
+    if (QFileInfo::exists(target)) {error("Choisissez un nouveau nom.");return;}
+    const auto a=assets.value(key); if (a.soundOnly) return;
+    temporary=QFileInfo(target).dir().filePath(".effect-"+QUuid::createUuid().toString()+".mp4");
+    QStringList args={"-v","error","-nostdin","-i",a.path,"-vf",QString("setpts=(PTS-STARTPTS)/%1,eq=saturation=%2:contrast=%3,fps=30,format=yuv420p").arg(speed).arg(saturation).arg(contrast),"-c:v","libopenh264","-b:v","12M"};
+    if (a.audio) args<<"-af"<<QString("atempo=%1,atempo=%1").arg(std::sqrt(speed))<<"-c:a"<<"aac";
+    generating=true;cancelled=false;diagnostics.clear();args<<temporary;
+    encoder.start(tool("ffmpeg"),args);message="Préparation de la variante…";emit changed();
+}
 void Editor::finish(bool ok) {
     if (!busy()) return;
     if (preparing()) {
@@ -578,6 +773,19 @@ void Editor::finish(bool ok) {
     ok=ok && QFile::rename(temporary,target);
     if (!ok) QFile::remove(temporary);
     temporary.clear();
+    if (generating) {
+        generating=false;
+        if (ok) importSource(QUrl::fromLocalFile(target));
+        else error(cancelled?"Opération annulée.":"Échec de préparation : "+QString::fromUtf8(diagnostics).right(350));
+        emit changed();return;
+    }
+    if (!speechWav.isEmpty() && ok) {
+        const auto dir=qEnvironmentVariable("LOGIXEL_SPEECH",QCoreApplication::applicationDirPath()+"/speech");
+        message="Transcription locale en cours…";
+        speech.start(dir+"/Release/whisper-cli.exe",{"-m",dir+"/ggml-base.bin","-l","auto","-t","4","-osrt","-of",speechWav,"-f",speechWav});
+        emit changed(); return;
+    }
+    speechWav.clear();
     message=ok ? "Export enregistré · "+target : cancelled ? "Export annulé." :
         "Échec de l’export. "+QString::fromUtf8(diagnostics).right(350);
     emit changed(); emit rendered(ok);

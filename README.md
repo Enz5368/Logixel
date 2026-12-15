@@ -4,7 +4,7 @@ Pour tester la version de développement Windows, double-cliquer sur `Logixel.cm
 
 Importer ajoute les fichiers à la bibliothèque. Sélectionnez une vignette, ou plusieurs avec Ctrl, puis glissez vers la timeline. Le temps affiché pendant le geste indique le début du premier clip. Le bouton « + À la tête de lecture » ajoute la sélection à la position du curseur. Chaque occurrence, y compris le premier visuel, peut être déplacée ou retirée. Le double-clic coupe un visuel avec son audio lié. Le clic droit ouvre les réglages disponibles.
 
-Une photo dure cinq secondes. Les PDF et présentations sont convertis en pages fixes de cinq secondes chacune. Le lecteur de présentations utilise LibreOffice ou PowerPoint installé localement. Le bouton supérieur exporte le montage entier. Le bouton de la timeline exporte la sélection.
+Une photo dure cinq secondes. Les PDF et présentations peuvent être importés en pages fixes. Le rendu animé des présentations utilise PowerPoint installé localement. Le lecteur de présentations utilise LibreOffice ou PowerPoint installé localement. Le bouton supérieur exporte le montage entier. Le bouton de la timeline exporte la sélection.
 
 Pour construire le One Dir sur le poste de développement déjà préparé, exécutez `powershell -ExecutionPolicy Bypass -File .\scripts\package-onedir.ps1` depuis la racine du dépôt. Le script compile la version Release et assemble le lecteur photo et PDF avec ses dépendances.
 
@@ -28,4 +28,4 @@ Le moteur distribué comprend MLT 7.42.0 (avformat et core), Qt Quick 6.8.3 et F
 
 La recette ouvre le même composant QML et appelle les mêmes opérations d’import, de recherche, de découpe et d’export que les boutons. Elle utilise des images et un son synthétiques, vérifie le déplacement du curseur en lecture, compare l’aperçu aux images de début et de fin de l’export, puis mesure la position des deux signaux audio dans le MP4. Le dossier temporaire de recette contient les médias et les diagnostics.
 
-Le [plan de la V1](docs/implementation-plan.md) décrit les étapes suivantes. Les essais avec des rushes Apple originaux et des installations Windows vierges nécessitent ces environnements.
+Le [cahier des charges](docs/cahier-des-charges.md) rassemble le périmètre, les recettes et les limites de la version de développement. Le [plan de la V1](docs/implementation-plan.md) décrit les étapes suivantes. Les essais avec des rushes Apple originaux et des installations Windows vierges nécessitent ces environnements.
