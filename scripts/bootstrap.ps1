@@ -38,3 +38,6 @@ if(!(Test-Path .deps/qt/Tools/mingw1310_64/bin/g++.exe)){
 }
 Fetch https://raw.githubusercontent.com/cisco/openh264/master/LICENSE .deps/notices/OpenH264-LICENSE.txt
 Fetch https://raw.githubusercontent.com/qt/qtbase/v6.8.3/LICENSES/Qt-GPL-exception-1.0.txt .deps/notices/Qt-GPL-exceptions.txt
+if (!(Test-Path .deps/venv/Scripts/python.exe)) { python -m venv .deps/venv }
+& .deps/venv/Scripts/python.exe -m pip install pypdfium2==5.15.2 pillow-heif==1.9.0 pywin32
+if ($LASTEXITCODE) {throw 'Installation des lecteurs PDF et photo'}

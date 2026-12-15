@@ -1,0 +1,9 @@
+$ErrorActionPreference='Stop'
+Push-Location (Join-Path $PSScriptRoot '..')
+try {
+    $python=(Resolve-Path .deps/venv/Scripts/python.exe).Path
+    & $python -m pip install pyinstaller==6.22.3
+    if ($LASTEXITCODE) {throw 'Installation de PyInstaller impossible'}
+    & $python -m PyInstaller --noconfirm --onedir --name media-reader --specpath build --workpath build/freeze --distpath build/helpers --collect-all pypdfium2_raw --collect-all pillow_heif --copy-metadata pypdfium2 --copy-metadata pillow-heif scripts/import-visual.py
+    if ($LASTEXITCODE) {throw 'Construction du lecteur de médias impossible'}
+} finally {Pop-Location}

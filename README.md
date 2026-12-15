@@ -1,5 +1,13 @@
 # Logixel
 
+Pour tester la version de développement Windows, double-cliquer sur `Logixel.cmd` après compilation avec `./scripts/build.ps1 Release -Dev`. Le lanceur utilise les dépendances locales de `.deps`.
+
+Importer ajoute les fichiers à la bibliothèque. Sélectionnez une vignette, ou plusieurs avec Ctrl, puis glissez vers la timeline. Le temps affiché pendant le geste indique le début du premier clip. Le bouton « + À la tête de lecture » ajoute la sélection à la position du curseur. Chaque occurrence, y compris le premier visuel, peut être déplacée ou retirée. Le double-clic coupe un visuel avec son audio lié. Le clic droit ouvre les réglages disponibles.
+
+Une photo dure cinq secondes. Les PDF et présentations sont convertis en pages fixes de cinq secondes chacune. Le lecteur de présentations utilise LibreOffice ou PowerPoint installé localement. Le bouton supérieur exporte le montage entier. Le bouton de la timeline exporte la sélection.
+
+Pour construire le One Dir sur le poste de développement déjà préparé, exécutez `powershell -ExecutionPolicy Bypass -File .\scripts\package-onedir.ps1` depuis la racine du dépôt. Le script compile la version Release et assemble le lecteur photo et PDF avec ses dépendances.
+
 Lancer `dist/Logixel-dev-win64/Logixel.exe` ou extraire entièrement le ZIP de développement. Importer une vidéo, lire ou sélectionner une image, choisir l’entrée avec I, la dernière image avec O, puis exporter la sélection en MP4. Voir [le guide utilisateur](packaging/README.txt).
 
 ## Reconstruction Windows x64

@@ -4,7 +4,15 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QQuickWindow>
+#ifdef LOGIXEL_UI_TESTS
+#include <QtTest/qtestmouse.h>
 
+static void clickItem(QQuickWindow *window, QQuickItem *item, double fraction, bool doubleClick) {
+    const auto point = item->mapToScene({item->width() * fraction, item->height() / 2}).toPoint();
+    if (doubleClick) QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, point);
+    else QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point);
+}
+#endif
 static bool openTestClip(Editor *editor, const QString &path) {
     if (!editor) return false;
     QEventLoop wait;
@@ -22,12 +30,14 @@ int main(int argc,char **argv) {
     if (!QDir::setCurrent(app.applicationDirPath())) return 2;
     // MLT uses UCRT, while the Qt 6.8 MinGW kit uses MSVCRT. Set the plugin
     // data path in both environments before MLT reads its initialization files.
-    qputenv("MLT_DATA","share/mlt-7");
+    const auto dataPath = qgetenv("LOGIXEL_MLT_DATA").isEmpty() ? QByteArray("share/mlt-7") : qgetenv("LOGIXEL_MLT_DATA");
+    const auto plugins = qgetenv("LOGIXEL_MLT_PLUGINS").isEmpty() ? QByteArray("plugins/mlt") : qgetenv("LOGIXEL_MLT_PLUGINS");
+    qputenv("MLT_DATA",dataPath);
     using PutEnv=int (__cdecl *)(const char *,const char *);
     if (auto setUcrt=reinterpret_cast<PutEnv>(GetProcAddress(GetModuleHandleW(L"ucrtbase.dll"),"_putenv_s")))
-        setUcrt("MLT_DATA","share/mlt-7");
-    if (!mlt_factory_init("plugins/mlt")) return 2;
-    mlt_environment_set("MLT_DATA","share/mlt-7");
+        setUcrt("MLT_DATA",dataPath.constData());
+    if (!mlt_factory_init(plugins.constData())) return 2;
+    mlt_environment_set("MLT_DATA",dataPath.constData());
     qmlRegisterType<Editor>("Logixel",1,0,"Preview");
     int result=1;
     {
@@ -46,6 +56,77 @@ int main(int argc,char **argv) {
                 if (args.size()==4 && editor->property("cursor").toInt()<2) {app.exit(9); return;}
                 app.exit(window && window->grabWindow().save(args[2]) ? 0 : 8);
             });
+#ifdef LOGIXEL_UI_TESTS
+        } else if (args.size()==4 && args[1]=="--test-library-drop") {
+            auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor=window->findChild<Editor*>("editor");
+            auto *shelf=window->findChild<QQuickItem*>("mediaShelf");
+            auto *track=window->findChild<QQuickItem*>("track");
+            if (!editor->importSource(QUrl::fromLocalFile(args[2])) || editor->count()!=0) return 20;
+            QTimer::singleShot(200,window,[&,window,editor,shelf,track,args] {
+                const auto from=shelf->mapToScene({20,20}).toPoint();
+                const auto to=track->mapToScene({track->width()/3,track->height()/2}).toPoint();
+                QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,from);
+                QTest::mouseMove(window,to);
+                QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,to);
+                const auto clips=editor->visualTracks();
+                if (clips.size()!=1 || std::abs(clips.first().toMap()["offset"].toInt()-300)>1) {app.exit(21);return;}
+                editor->moveTrack(true,0,360);
+                if (editor->visualTracks().first().toMap()["offset"].toInt()!=360) {app.exit(22);return;}
+                QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){
+                    if (!ok) qWarning()<<editor->property("status");
+                    app.exit(ok?0:23);
+                });
+                if (!editor->render(QUrl::fromLocalFile(args[3]),true)) app.exit(24);
+            });
+        } else if (args.size()==6 && args[1]=="--test-composition") {
+            auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
+            if (!openTestClip(editor,args[2])) return 14;
+            editor->seek(30);
+            if (!openTestClip(editor,args[3]) || !openTestClip(editor,args[4])) return 15;
+            editor->moveTrack(false,0,90);
+            editor->adjustTrack(false,0,50);
+            editor->adjustTrack(true,0,50);
+            editor->splitVisual(0,75);
+            if (editor->visualTracks().size()!=2 || editor->audioTracks().size()!=1) return 16;
+            for (int frame : {15,60,90,185}) {
+                editor->seek(frame);
+                if (!editor->currentFrame().save(args[5]+"."+QString::number(frame)+".png")) return 17;
+            }
+            QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){
+                if (!ok) qWarning()<<editor->property("status");
+                app.exit(ok?0:18);
+            });
+            if (!editor->render(QUrl::fromLocalFile(args[5]))) return 19;
+        } else if ((args.size()==4 || args.size()==5) && args[1]=="--test-split") {
+            auto *window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor = window->findChild<Editor*>("editor");
+            auto *track = window->findChild<QQuickItem*>("track");
+            if (!track || !openTestClip(editor, args[2]) || editor->count() < 4) return 4;
+            if (editor->property("audioOnly").toBool()) track=window->findChild<QQuickItem*>("linkedAudio");
+            if (args.size()==5 && !openTestClip(editor,args[4])) return 4;
+            const auto background=editor->audioTracks();
+            QTimer::singleShot(200, window, [&,window,editor,track,args,background] {
+                const int middle = editor->count() / 2;
+                clickItem(window, track, 0.5, true);
+                if (editor->segmentStarts() != QList<int>{0, middle}) { app.exit(10); return; }
+                editor->seek(middle + 1);
+                clickItem(window, editor, 0.5, true);
+                if (editor->segmentStarts() != QList<int>{0, middle, middle + 1}) { app.exit(11); return; }
+                if (args.size()==5) {
+                    const auto after=editor->audioTracks();
+                    if (background.size()!=1 || after.size()!=1 ||
+                        background[0].toMap()["frames"]!=after[0].toMap()["frames"] ||
+                        background[0].toMap()["name"]!=after[0].toMap()["name"]) { app.exit(13); return; }
+                }
+                clickItem(window, track, 0.25, false);
+                if (editor->property("first").toInt() != 0 || editor->property("limit").toInt() != middle) {
+                    app.exit(12); return;
+                }
+                QObject::connect(editor, &Editor::rendered, &app, [&app](bool ok){ app.exit(ok ? 0 : 5); });
+                if (!editor->render(QUrl::fromLocalFile(args[3]))) app.exit(6);
+            });
+#endif
         } else if (args.size()==4 && args[1]=="--test-segment") {
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
             if (!openTestClip(editor,args[2]) || editor->count()<150) {

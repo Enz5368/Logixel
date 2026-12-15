@@ -1,16 +1,22 @@
 $ErrorActionPreference='Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
+$localTools=Join-Path (Get-Location) '.deps/mingw64/bin'
+if (Test-Path "$localTools/gcc.exe") { $env:Path="$localTools;$env:Path" }
+$mltCompiler=Split-Path (Get-Command gcc).Source
+& "$PSScriptRoot/build.ps1" Release
+& "$PSScriptRoot/build-media-reader.ps1"
 $out=Join-Path (Get-Location) 'dist/Logixel-dev-win64'
 $qt=(Resolve-Path .deps/qt/6.8.3/mingw_64).Path
 $sdk=(Resolve-Path .deps/mlt-sdk).Path
 $ff=(Get-ChildItem .deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1).FullName
 $cc=(Resolve-Path .deps/qt/Tools/mingw1310_64/bin).Path
-$mltCompiler=Split-Path (Get-Command gcc).Source
 $env:Path="$qt/bin;$cc;"+$env:Path
 foreach($dir in '','plugins/mlt','share/mlt-7','licenses'){
     New-Item -ItemType Directory -Force (Join-Path $out $dir) | Out-Null
 }
 Copy-Item build/qtkit/Release/Logixel.exe $out -Force
+New-Item -ItemType Directory -Force "$out/media-reader" | Out-Null
+Copy-Item build/helpers/media-reader/* "$out/media-reader" -Recurse -Force
 & "$qt/bin/windeployqt.exe" --release --no-translations --no-compiler-runtime --qmldir ui --plugindir "$out/plugins" "$out/Logixel.exe"
 if($LASTEXITCODE){throw 'Déploiement Qt'}
 foreach($name in 'libgcc_s_seh-1.dll','libstdc++-6.dll'){Copy-Item "$cc/$name" $out -Force}
