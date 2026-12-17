@@ -142,7 +142,7 @@ ApplicationWindow {
     property real dragY:0
     property bool bypass:false
     Timer {
-        interval:80;repeat:true;running:win.hoverFrame>=0 && visualRows.count>2 && win.dragY>=0 && win.dragY<=visualRows.height
+        interval:80;repeat:true;running:win.hoverFrame>=0 && visualRows.contentHeight>visualRows.height && win.dragY>=0 && win.dragY<=visualRows.height
         onTriggered:{
             if (win.dragY<10) visualRows.contentY=Math.max(visualRows.originY,visualRows.contentY-8)
             else if(win.dragY>visualRows.height-10) visualRows.contentY=Math.min(visualRows.originY+visualRows.contentHeight-visualRows.height,visualRows.contentY+8)
@@ -362,7 +362,10 @@ ApplicationWindow {
         }
         readonly property int trackHeight: visual && groups.some(g=>g.linked) ? 66 : 34
         readonly property int visibleHeight: Math.min(2,count)*trackHeight
-        Layout.preferredHeight: visibleHeight
+        Layout.fillHeight: true
+        Layout.minimumHeight: count ? 30 : 0
+        Layout.preferredHeight: count*trackHeight
+        Layout.maximumHeight: count*trackHeight
         clip: true
         ScrollBar.vertical: ScrollBar {}
         delegate: Item {
@@ -771,6 +774,7 @@ ApplicationWindow {
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 14; spacing: 10
         RowLayout {
+            id: headerRow
             visible:!win.immersive;Layout.fillWidth: true; Layout.preferredHeight: 44; spacing: 10
             Txt {text: "Logixel"; font.family: "Georgia"; font.pixelSize: 25}
             Rectangle {Layout.leftMargin: 7; width: 1; height: 22; color: "#545454"}
@@ -796,7 +800,10 @@ ApplicationWindow {
             Action {text: win.importing?"Annuler l’import":exportPanel.rendering?"Voir l’export":ed.busy?"Arrêter…":"Exporter le montage"; accent: true; enabled: ed.count>0 || ed.busy; onClicked: { if (win.importing) win.cancelImport(0); else if (exportPanel.rendering) exportPanel.open(); else if (ed.busy) guard.request("Arrêter le traitement ?","cancel",()=>ed.cancel()); else { win.exportFull=true; save.open() } }}
         }
         RowLayout {
+            id: upperPanels
+            objectName: "upperPanels"
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 8
+            Layout.minimumHeight: 210
             Card {visible:!win.immersive; Layout.preferredWidth: Math.max(192,Math.min(244,win.width*0.19)); Layout.fillHeight: true
                 ColumnLayout {anchors.fill: parent; anchors.margins: 10; spacing: 5
                     RowLayout {
@@ -1156,7 +1163,53 @@ ApplicationWindow {
                 }
             }
         }
-        Card {id: workspace;visible:!win.immersive; Layout.fillWidth: true; Layout.preferredHeight: (ed.baseFrames || !ed.count ? 208 : 148) + audioRows.visibleHeight + visualRows.visibleHeight
+        Card {
+            id: workspace
+            objectName: "workspace"
+            visible: !win.immersive
+            Layout.fillWidth: true
+            readonly property int autoHeight: (ed.baseFrames || !ed.count ? 208 : 148) + audioRows.visibleHeight + visualRows.visibleHeight
+            readonly property int minPanel: 155 + (visualRows.count ? 37 : 0) + (audioRows.count ? 37 : 0)
+                                            + (ed.baseFrames ? 30 : 0) + (ed.linkedAudio ? 35 : 0)
+            readonly property int maxPanel: parent.height - headerRow.height - statusLine.height - 3*parent.spacing - upperPanels.Layout.minimumHeight
+            function bounded(h) { return Math.min(maxPanel,Math.max(minPanel,Math.round(h))) }
+            Layout.preferredHeight: bounded(divider.requested || win.prefs.timelineHeight || autoHeight)
+            MouseArea {
+                id: divider
+                objectName: "timelineDivider"
+                anchors.bottom: parent.top
+                width: parent.width
+                height: 10
+                hoverEnabled: true
+                cursorShape: Qt.SizeVerCursor
+                property real originY
+                property real initialHeight
+                property int requested: 0
+                onPressed: mouse => {
+                    originY = mapToItem(win.contentItem,mouse.x,mouse.y).y
+                    initialHeight = workspace.height
+                }
+                onPositionChanged: mouse => {
+                    if (pressed) requested = workspace.bounded(initialHeight + originY - mapToItem(win.contentItem,mouse.x,mouse.y).y)
+                }
+                onReleased: {
+                    if (requested) win.prefs.timelineHeight = requested
+                    requested = 0
+                }
+                onCanceled: requested = 0
+                onDoubleClicked: {
+                    requested = 0
+                    win.prefs.timelineHeight = 0
+                }
+                ToolTip.visible: containsMouse && !pressed
+                ToolTip.delay: 650
+                ToolTip.text: "Glisser pour redimensionner le montage · Double-clic pour rétablir la hauteur automatique"
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 68; height: 4; radius: 2
+                    color: divider.pressed || divider.containsMouse ? win.mint : "#68686e"
+                }
+            }
             WheelHandler {
                 acceptedModifiers:Qt.ControlModifier
                 onWheel:event=>win.changeZoom(event.angleDelta.y>0?1.25:0.8,Math.min(1,Math.max(0,(point.position.x-14)/ruler.width)))
@@ -1244,6 +1297,8 @@ ApplicationWindow {
                 }
                 ClipRows { id:visualRows; objectName:"visualRows"; visual: true }
                 Rectangle {id: track; objectName:"track"; Layout.fillWidth:true; Layout.fillHeight:true; color:ed.baseFrames || !ed.count ? "#292929" : "transparent"; radius:4; clip:true
+                    Layout.minimumHeight: ed.baseFrames ? 30 : 0
+                    Layout.preferredHeight: Layout.minimumHeight
                     Rectangle {visible: ed.baseFrames>0; x:track.width*(ed.first-win.viewStart)/Math.max(1,win.span); width:track.width*(ed.limit-ed.first)/Math.max(1,win.span); height:parent.height; color:"#50504d"; border.color:win.mint; radius:4}
                     Repeater {
                         model: ed.audioOnly || !ed.baseFrames ? [] : ed.segmentStarts
@@ -1316,6 +1371,6 @@ ApplicationWindow {
                 }
             }
         }
-        Txt {text:ed.status||"Prêt"; Layout.fillWidth:true; color:win.soft; font.pixelSize:12; wrapMode:Text.WrapAnywhere}
+        Txt {id:statusLine; text:ed.status||"Prêt"; Layout.fillWidth:true; color:win.soft; font.pixelSize:12; wrapMode:Text.WrapAnywhere}
     }
 }
