@@ -45,6 +45,9 @@ int main(int argc,char **argv) {
         engine.load(QUrl("qrc:/ui/Main.qml"));
         if (engine.rootObjects().isEmpty()) return 3;
         const auto args=app.arguments();
+#ifdef LOGIXEL_UI_TESTS
+        int submittedPeak=-1;
+#endif
         if (args.size()==3 && args[1]=="--project") {
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
             QTimer::singleShot(0,editor,[editor,args]{editor->loadProject(args[2]);});
@@ -61,6 +64,29 @@ int main(int argc,char **argv) {
                 app.exit(window && window->grabWindow().save(args[2]) ? 0 : 8);
             });
 #ifdef LOGIXEL_UI_TESTS
+        } else if (args.size()==4 && args[1]=="--test-linked-audio") {
+            auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor=window->findChild<Editor*>("editor");
+            auto url=QUrl::fromLocalFile(args[2]);
+            if (!editor->importSource(url) || !editor->insertSource(url,0,0)) return 46;
+            editor->splitVisual(0,30);
+            editor->seek(33);
+            QObject::connect(editor,&Editor::audioSubmitted,&app,[&submittedPeak](int value){
+                submittedPeak=std::max(submittedPeak,value);
+            });
+            editor->toggle();
+            QTimer::singleShot(900,&app,[&,window,editor,args]{
+                if (editor->playing()) editor->toggle();
+                auto clips=editor->visualTracks();
+                if (clips.size()!=2 || !window->grabWindow().save(args[3]+".png")) {app.exit(47);return;}
+                for (auto v:clips) {
+                    auto clip=v.toMap();
+                    if (!clip["audio"].toBool() || !QFileInfo::exists(clip["wave"].toUrl().toLocalFile()) ||
+                        submittedPeak<0 || clip["silent"].toBool()!=(submittedPeak==0)) {app.exit(48);return;}
+                }
+                QObject::connect(editor,&Editor::rendered,&app,[&app](bool ok){app.exit(ok?0:49);});
+                if (!editor->render(QUrl::fromLocalFile(args[3]),true,640,360)) app.exit(50);
+            });
         } else if (args.size()==4 && args[1]=="--test-pages") {
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
             auto url=QUrl::fromLocalFile(args[2]);

@@ -109,6 +109,7 @@ ApplicationWindow {
                 const lane=visual?clips[n].lane:n
                 let group=result.find(g=>g.lane===lane)
                 if (!group) {group={lane:lane,clips:[]}; result.push(group)}
+                if (visual && clips[n].audio) group.linked=true
                 group.clips.push(Object.assign({clipIndex:n},clips[n]))
             }
             return result
@@ -122,49 +123,64 @@ ApplicationWindow {
         verticalLayoutDirection: visual ? ListView.BottomToTop : ListView.TopToBottom
         visible: count > 0
         Layout.fillWidth: true
-        Layout.preferredHeight: Math.min(68, count*34)
+        readonly property int trackHeight: visual && groups.some(g=>g.linked) ? 66 : 34
+        readonly property int visibleHeight: Math.min(2,count)*trackHeight
+        Layout.preferredHeight: visibleHeight
         clip: true
         ScrollBar.vertical: ScrollBar {}
         delegate: Item {
             id: laneRow
             required property var modelData
-            width: rows.width; height: 34
+            width: rows.width; height: rows.trackHeight
             Repeater {
                 model: laneRow.modelData.clips
                 delegate: Item {
                     id:row
                     required property var modelData
                     readonly property int index:modelData.clipIndex
-                    width:rows.width; height:34
+                    width:rows.width; height:rows.trackHeight
             Rectangle {
                 id: clipBox
                 property real translation:0
                 x: (modelData.offset-win.viewStart) * row.width / Math.max(1,win.span)+translation
                 width: Math.max(3,modelData.frames * row.width / Math.max(1,win.span))
-                height: 31; clip: true; radius: 3
+                height: rows.visual && modelData.audio ? 63 : 31; clip: true; radius: 3
                 border.width:win.clipSelection.includes(modelData.id)?2:0
                 border.color:win.mint
                 color: rows.visual ? "#494655" : "#304442"
                 Image {
                     width: rows.visual ? Math.min(56,parent.width) : parent.width
-                    height: parent.height
+                    height: 31
                     source: rows.visual ? modelData.thumb : modelData.wave
                     opacity: rows.visual ? 1 : 0.3
                     fillMode: rows.visual ? Image.PreserveAspectCrop : Image.Stretch
                 }
                 Txt {
-                    anchors.fill: parent; anchors.leftMargin: rows.visual ? 60 : 8
+                    anchors.left: parent.left; anchors.right: parent.right; height:31; anchors.leftMargin: rows.visual ? 60 : 8
                     verticalAlignment: Text.AlignVCenter
                     text: modelData.name
                 }
                 Rectangle {
                     visible: rows.visual && !!modelData.audio
-                    anchors.bottom: parent.bottom; width: parent.width; height: 9
+                    y: 33; width: parent.width; height: 29
                     color: "#385650"; clip: true
                     Image {
                         x: rows.visual ? -row.width*modelData.in/Math.max(1,win.span) : 0
                         width: rows.visual ? row.width*modelData.sourceFrames/Math.max(1,win.span) : 0
                         height: parent.height; source: modelData.wave; fillMode: Image.Stretch
+                        opacity: 0.6
+                    }
+                    Rectangle {
+                        x: 6; anchors.verticalCenter: parent.verticalCenter
+                        width: linkedLabel.implicitWidth+10; height: 19
+                        visible: parent.width>=width+12
+                        radius: 3; color: "#cc203632"
+                        Txt {
+                            id: linkedLabel
+                            anchors.centerIn: parent
+                            font.pixelSize: 11
+                            text: modelData.silent ? "Son lié · source silencieuse" : "Son lié"
+                        }
                     }
                 }
                 MouseArea {
@@ -534,7 +550,7 @@ ApplicationWindow {
                 }
             }
         }
-        Card {id: workspace; Layout.fillWidth: true; Layout.preferredHeight: 208 + Math.min(ed.audioTracks.length,2)*34 + Math.min(ed.visualTracks.length,2)*34
+        Card {id: workspace; Layout.fillWidth: true; Layout.preferredHeight: (ed.baseFrames || !ed.count ? 208 : 148) + audioRows.visibleHeight + visualRows.visibleHeight
             Rectangle {
                 visible:ed.count>0 && ed.cursor>=win.viewStart && ed.cursor<win.viewStart+win.span
                 x:ruler.parent.x+ruler.x+ruler.width*(ed.cursor-win.viewStart)/win.span
@@ -559,6 +575,27 @@ ApplicationWindow {
                         height:parent.height;color:"#554e756b";border.color:win.mint;z:2
                     }
                     id: ruler
+                    Rectangle {
+                        visible: !ed.baseFrames && (ed.first>0 || ed.limit<ed.count)
+                        readonly property int leftFrame: Math.max(ed.first,win.viewStart)
+                        readonly property int rightFrame: Math.min(ed.limit,win.viewStart+win.span)
+                        x: (leftFrame-win.viewStart)*parent.width/win.span
+                        width: Math.max(0,rightFrame-leftFrame)*parent.width/win.span
+                        anchors.bottom: parent.bottom
+                        height: 3
+                        color: "#9bc8bc"
+                        z: 1
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: ed.count>0 && !ed.busy
+                        function scrub(x) {
+                            win.showTimeline()
+                            ed.selectAt(Math.max(0,Math.min(ed.count-1,win.viewStart+Math.floor(x*win.span/width))))
+                        }
+                        onPressed: mouse=>scrub(mouse.x)
+                        onPositionChanged: mouse=>{ if (pressed) scrub(mouse.x) }
+                    }
                     Layout.fillWidth: true; Layout.preferredHeight: 24
                     readonly property int divisions: Math.max(2, Math.floor(width / 130))
                     Repeater {
@@ -583,10 +620,10 @@ ApplicationWindow {
                     onPositionChanged:if(pressed) win.viewStart=Math.round(position*win.extent)
                 }
                 ClipRows { id:visualRows; visual: true }
-                Rectangle {id: track; objectName:"track"; Layout.fillWidth:true; Layout.fillHeight:true; color:"#292929"; radius:4; clip:true
-                    Rectangle {visible: ed.count>0; x:track.width*(ed.first-win.viewStart)/Math.max(1,win.span); width:track.width*(ed.limit-ed.first)/Math.max(1,win.span); height:parent.height; color:"#50504d"; border.color:win.mint; radius:4}
+                Rectangle {id: track; objectName:"track"; Layout.fillWidth:true; Layout.fillHeight:true; color:ed.baseFrames || !ed.count ? "#292929" : "transparent"; radius:4; clip:true
+                    Rectangle {visible: ed.baseFrames>0; x:track.width*(ed.first-win.viewStart)/Math.max(1,win.span); width:track.width*(ed.limit-ed.first)/Math.max(1,win.span); height:parent.height; color:"#50504d"; border.color:win.mint; radius:4}
                     Repeater {
-                        model: ed.audioOnly ? [] : ed.segmentStarts
+                        model: ed.audioOnly || !ed.baseFrames ? [] : ed.segmentStarts
                         delegate: Item {
                             required property int index
                             required property int modelData
@@ -617,7 +654,7 @@ ApplicationWindow {
                         onPressed: mouse => ed.selectAt(frameAt(mouse.x))
                         onPositionChanged: mouse => { if (pressed) ed.selectAt(frameAt(mouse.x)) }
                         onDoubleClicked: mouse => { if (ed.baseFrames) ed.splitAt(frameAt(mouse.x)) }
-                        ToolTip.visible: containsMouse && !pressed
+                        ToolTip.visible: ed.baseFrames>0 && containsMouse && !pressed
                         hoverEnabled: true
                         ToolTip.delay: 800
                         ToolTip.text: "Double-cliquez pour scinder à cette image"

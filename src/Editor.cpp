@@ -364,7 +364,7 @@ QVariantList Editor::visualTracks() const {
     QVariantList tracks;
     for (const auto &l : layers)
         tracks << QVariantMap{{"id",l.id},{"name",l.name},{"frames",l.length},{"offset",l.offset},{"thumb",l.thumb},{"audio",l.audio},
-                              {"wave",waves.value(l.original)},{"in",l.in},{"sourceFrames",mlt_producer_get_length(l.reader)},{"aspect",double(l.profile->width)/l.profile->height},
+                              {"silent",silentSources.contains(l.original)},{"wave",waves.value(l.original)},{"in",l.in},{"sourceFrames",mlt_producer_get_length(l.reader)},{"aspect",double(l.profile->width)/l.profile->height},
                               {"x",l.x},{"y",l.y},{"size",l.size},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane}};
     return tracks;
 }
@@ -499,6 +499,8 @@ void Editor::prepareWave(const QString &path) {
     connect(job,&QProcess::finished,this,[this,job,path,png](int code,QProcess::ExitStatus status) {
         pendingWaves.remove(path);
         if (code==0 && status==QProcess::NormalExit) {
+            if (job->readAllStandardError().contains("Peak level dB: -inf"))
+                silentSources.insert(path);
             waves.insert(path,QUrl::fromLocalFile(png)); emit mediaChanged();
         }
         job->deleteLater();
@@ -506,9 +508,10 @@ void Editor::prepareWave(const QString &path) {
     connect(job,&QProcess::errorOccurred,this,[this,job,path](QProcess::ProcessError e) {
         if (e==QProcess::FailedToStart) {pendingWaves.remove(path); job->deleteLater();}
     });
-    job->start(tool("ffmpeg"),{"-nostdin","-loglevel","error","-i",path,"-filter_complex",
-        "[0:a:0]aformat=sample_rates=4000:channel_layouts=mono,showwavespic=s=1200x40:colors=white:scale=sqrt",
-        "-frames:v","1",png});
+    job->start(tool("ffmpeg"),{"-nostdin","-hide_banner","-nostats","-loglevel","info","-i",path,"-filter_complex",
+        "[0:a:0]astats=measure_perchannel=none:measure_overall=Peak_level,"
+        "aformat=sample_rates=4000:channel_layouts=mono,showwavespic=s=2400x64:colors=white:scale=sqrt[wave]",
+        "-map","[wave]","-frames:v","1","-update","1",png});
 }
 bool Editor::showFrame(bool sound) {
     if (!producer) return false;
@@ -582,7 +585,14 @@ void Editor::sendAudio(mlt_frame frame) {
     if (waveOutPrepareHeader(device,&chunk.header,sizeof(WAVEHDR))!=MMSYSERR_NOERROR) {packets.pop_back(); return;}
     if (waveOutWrite(device,&chunk.header,sizeof(WAVEHDR))!=MMSYSERR_NOERROR) {
         waveOutUnprepareHeader(device,&chunk.header,sizeof(WAVEHDR)); packets.pop_back();
+        return;
     }
+#ifdef LOGIXEL_UI_TESTS
+    int peak=0;
+    for (size_t sample=0;sample<mix.size();++sample)
+        peak=std::max(peak,std::abs(int(output[sample])));
+    emit audioSubmitted(peak);
+#endif
 }
 void Editor::stop() {
     timer.stop();

@@ -102,6 +102,9 @@ signals:
     void mediaChanged();
     void segmentsChanged();
     void changed();
+#ifdef LOGIXEL_UI_TESTS
+    void audioSubmitted(int peak);
+#endif
     void rendered(bool ok);
     void prepared(bool ok);
 private:
@@ -112,7 +115,7 @@ private:
     bool addAudio(const QString &path);
     void prepareWave(const QString &path);
     QHash<QString,QUrl> waves;
-    QSet<QString> pendingWaves;
+    QSet<QString> pendingWaves, silentSources;
     struct Sound { QString path; mlt_producer reader; int length; int offset=0; int gain=100; int in=0; int fade=0; QString id=QUuid::createUuid().toString(); };
     struct Layer {
         QString path, name;
