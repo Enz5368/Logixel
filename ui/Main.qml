@@ -14,7 +14,22 @@ ApplicationWindow {
     readonly property color mint: "#dddcd8"
     font.family: "Segoe UI"
     property var importQueue: []
+    property var clipSelection: []
     property var chosen: []
+    property string expandedDoc:""
+    function assetKey(a) { return a.url.toString()+"#"+(a.page??"all") }
+    function rank(a) { return chosen.findIndex(m=>assetKey(m)===assetKey(a)) }
+    property int activeLane:0
+    property int hoverLane:0
+    property real dragX:0
+    Timer {
+        interval:45; repeat:true; running:win.hoverFrame>=0 && (win.dragX<18 || win.dragX>ruler.width-18)
+        onTriggered:{
+            const step=Math.max(1,Math.round(win.span/90))
+            win.viewStart=Math.max(0,win.viewStart+(win.dragX<18?-step:step))
+            win.hoverFrame=win.snapped(win.viewStart+win.dragX*win.span/ruler.width)
+        }
+    }
     property bool sourceView:false
     property int activeVisual:-1
     function showTimeline() {
@@ -45,9 +60,9 @@ ApplicationWindow {
     }
     function addChosen(frame,lane) {
         showTimeline()
-        if (lane===undefined) lane=visualRows.groups.length?visualRows.groups[0].lane:0
+        if (lane===undefined) lane=win.activeLane
         for (const asset of chosen) {
-            if (ed.insertSource(asset.url,frame,lane)) frame += asset.frames
+            if (asset.page!==undefined ? ed.placePage(asset.url,asset.page,frame,lane) : ed.insertSource(asset.url,frame,lane)) frame += asset.frames
         }
     }
     property bool exportFull: true
@@ -123,9 +138,12 @@ ApplicationWindow {
                     width:rows.width; height:34
             Rectangle {
                 id: clipBox
-                x: (modelData.offset-win.viewStart) * row.width / Math.max(1,win.span)
+                property real translation:0
+                x: (modelData.offset-win.viewStart) * row.width / Math.max(1,win.span)+translation
                 width: Math.max(3,modelData.frames * row.width / Math.max(1,win.span))
                 height: 31; clip: true; radius: 3
+                border.width:win.clipSelection.includes(modelData.id)?2:0
+                border.color:win.mint
                 color: rows.visual ? "#494655" : "#304442"
                 Image {
                     width: rows.visual ? Math.min(56,parent.width) : parent.width
@@ -157,24 +175,31 @@ ApplicationWindow {
                     cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     onPressed: mouse => {
                         win.showTimeline()
-                        if (rows.visual) win.activeVisual=index
+                        const id=modelData.id
+                        if (mouse.modifiers & Qt.ControlModifier)
+                            win.clipSelection=win.clipSelection.includes(id)?win.clipSelection.filter(v=>v!==id):win.clipSelection.concat([id])
+                        else if (!win.clipSelection.includes(id)) win.clipSelection=[id]
+                        if (rows.visual) {win.activeVisual=index; win.activeLane=modelData.lane}
                         origin=mapToItem(row,mouse.x,0).x; initial=modelData.offset; moved=false
                     }
                     onPositionChanged: mouse => {
                         if (!pressed) return
                         const delta=mapToItem(row,mouse.x,0).x-origin
                         if (Math.abs(delta)>3 || Math.abs(mouse.y-height/2)>height) moved=true
-                        if (moved) clipBox.x=Math.max(0,Math.min(row.width-2,(initial-win.viewStart)*row.width/win.span+delta))
+                        if (moved) clipBox.translation=Math.max(-initial*row.width/win.span,delta)
                     }
                     onReleased: mouse => {
                         if (moved) {
                             const frame=win.snapped(win.viewStart+clipBox.x*win.span/row.width)
-                            if (rows.visual) ed.relocateVisual(index,frame,rows.laneAt(this,mouse.x,mouse.y))
+                            clipBox.translation=0
+                            if (win.clipSelection.length>1) ed.moveSelection(win.clipSelection,frame-initial)
+                            else if (rows.visual) ed.relocateVisual(index,frame,rows.laneAt(this,mouse.x,mouse.y))
                             else ed.moveTrack(false,index,frame)
                         }
                         else ed.seek(win.viewStart+Math.floor(mapToItem(row,mouse.x,0).x*win.span/row.width))
                     }
-                    onDoubleClicked: mouse => { if (rows.visual) ed.splitVisual(index,win.viewStart+Math.floor(mapToItem(row,mouse.x,0).x*win.span/row.width)) }
+                    onCanceled:clipBox.translation=0
+                    onDoubleClicked: mouse => { const frame=win.viewStart+Math.floor(mapToItem(row,mouse.x,0).x*win.span/row.width); if (rows.visual) ed.splitVisual(index,frame); else ed.splitAudio(index,frame) }
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                     onClicked: mouse => { if (mouse.button===Qt.RightButton) menu.popup() }
                     Menu {
@@ -216,6 +241,8 @@ ApplicationWindow {
     FileDialog {id:relocate; onAccepted:ed.replacementChosen(selectedFile); onRejected:ed.replacementChosen("")}
     FileDialog {id:derived;property bool animated:false;fileMode:FileDialog.SaveFile;defaultSuffix:animated?"mp4":"mov"
         onAccepted:ed.generateMedia(win.chosen[0].url,selectedFile,animated)}
+    FileDialog {id:motionFile;fileMode:FileDialog.SaveFile;defaultSuffix:"mp4";title:"Enregistrer la composante animée"
+        onAccepted:ed.generateMedia(win.chosen[0].url,selectedFile,false,true)}
     Dialog {id:effects;modal:true;anchors.centerIn:parent;title:"Variante du média";standardButtons:Dialog.Ok|Dialog.Cancel
         onAccepted:effectFile.open()
         GridLayout {columns:2
@@ -241,21 +268,6 @@ ApplicationWindow {
         }
     }
     Dialog {
-        id:pagePicker; modal:true; anchors.centerIn:parent; title:"Ajouter une page au montage"
-        property var asset: ({})
-        GridView {
-            implicitWidth:460;implicitHeight:290;cellWidth:110;cellHeight:95;clip:true;model:pagePicker.asset.pages||[]
-            delegate:Item {
-                required property int index
-                required property var modelData
-                width:105;height:90
-                Image {width:105;height:66;fillMode:Image.PreserveAspectFit;source:modelData}
-                Label {y:67;text:"Page "+(index+1)}
-                MouseArea {anchors.fill:parent;onClicked:{win.showTimeline();ed.placePage(pagePicker.asset.url,index,ed.cursor);pagePicker.close()}}
-            }
-        }
-    }
-    Dialog {
         id:captureDialog; modal:true; anchors.centerIn:parent; title:"Enregistrer"
         property var devices: ({})
         onOpened:devices=ed.captureDevices()
@@ -263,6 +275,7 @@ ApplicationWindow {
             ComboBox {id:mode; model:["Écran","Webcam","Voix off"]; Layout.fillWidth:true}
             ComboBox {id:camera;visible:mode.currentIndex===1;model:captureDialog.devices.cameras||[];Layout.fillWidth:true}
             ComboBox {id:mic;model:["Sans micro"].concat(captureDialog.devices.mics||[]);Layout.fillWidth:true}
+            Label {visible:mode.currentIndex===2;text:"Voix off à "+win.tc(ed.cursor)}
             Button {text:"Choisir le fichier et démarrer…";enabled:(mode.currentIndex!==1||camera.currentIndex>=0)&&(mode.currentIndex!==2||mic.currentIndex>0)
                 onClicked:recordFile.open()}
         }
@@ -297,7 +310,7 @@ ApplicationWindow {
     Shortcut {sequence:"Ctrl+Y"; onActivated:ed.undoEdit(true)}
     Shortcut {sequence:"Ctrl+V";enabled:!ed.busy;onActivated:ed.pasteClip(ed.cursor)}
     FileDialog {id: pick; fileMode: FileDialog.OpenFiles; title: "Importer un média"; nameFilters: ["Tous les médias (*)", "Photos (*.jpg *.jpeg *.png *.heic *.heif *.avif *.webp *.tif *.bmp)", "Diaporamas et PDF (*.pdf *.pptx *.ppt *.pps *.ppsx *.odp)", "Audio (*.mp3 *.m4a *.aac *.wav *.ogg *.flac *.opus *.amr)", "Vidéo (*.mov *.mp4 *.m4v *.mkv *.webm *.avi *.3gp)", "Tous les fichiers (*)"]; onAccepted: win.importFiles(selectedFiles)}
-    FileDialog {id: save; title: win.exportFull ? "Exporter le montage" : "Exporter la sélection"; fileMode: FileDialog.SaveFile; defaultSuffix: outputType.currentText; nameFilters: [outputType.currentText.toUpperCase()+" (*."+outputType.currentText+")"]; onAccepted: ed.render(selectedFile,win.exportFull,outW.value,outH.value,outFps.value,rate.value)}
+    FileDialog {id: save; title: win.exportFull ? "Exporter le montage" : "Exporter la sélection"; fileMode: FileDialog.SaveFile; defaultSuffix: outputType.currentText; nameFilters: [outputType.currentText.toUpperCase()+" (*."+outputType.currentText+")"]; onAccepted: ed.render(selectedFile,win.exportFull,outW.value,outH.value,outFps.value,rate.value,hdrProfile.currentIndex===1)}
     Shortcut {sequence: "Ctrl+O"; enabled: !ed.busy; onActivated: pick.open()}
     Shortcut {sequence: "Space"; onActivated: win.sourceView?sourceMonitor.toggle():ed.toggle()}
     Shortcut {sequence: "I"; onActivated: ed.mark(true)}
@@ -341,7 +354,16 @@ ApplicationWindow {
                         id: shelf
                         objectName: "mediaShelf"
                         Layout.fillWidth: true; Layout.fillHeight: true
-                        model: ed.library; clip: true
+                        model: {
+                            const items=[]
+                            for (const asset of ed.library) {
+                                items.push(asset)
+                                if (asset.pages && asset.url.toString()===win.expandedDoc)
+                                    asset.pages.forEach((image,i)=>items.push(Object.assign({},asset,{page:i,image:image,frames:150,name:"Page "+(i+1)})))
+                            }
+                            return items
+                        }
+                        clip: true
                         cellWidth: width >= 176 ? width/2 : width
                         cellHeight: 87
                         delegate: Item {
@@ -351,10 +373,11 @@ ApplicationWindow {
                                 Image { anchors.fill: parent; source: modelData.image; fillMode: Image.PreserveAspectFit }
                                 Txt { visible: modelData.image.toString()===""; anchors.centerIn: parent; text: "Audio" }
                             }
-                            Txt { y: 58; width: parent.width; text: modelData.name; font.pixelSize: 12 }
+                            Txt { y: 71; width: parent.width; color:win.soft; text:modelData.frames?win.tc(modelData.frames):''; font.pixelSize:10 }
+                            Txt { y: 58; width: parent.width; text:(win.chosen.length>1 && win.rank(modelData)>=0?(win.rank(modelData)+1)+". ":"")+modelData.name; font.pixelSize: 12 }
                             Rectangle {
                                 anchors.fill: parent; color: "transparent"
-                                border.width: win.chosen.some(m=>m.url.toString()===modelData.url.toString()) ? 2 : 0
+                                border.width: win.rank(modelData)>=0 ? 2 : 0
                                 border.color: win.ink
                             }
                             MouseArea {
@@ -370,28 +393,33 @@ ApplicationWindow {
                                 onPressed: mouse=>{
                                     initial=Qt.point(mouse.x,mouse.y); dragging=false
                                     const current=win.chosen
-                                    const found=current.some(m=>m.url.toString()===modelData.url.toString())
+                                    const found=win.rank(modelData)>=0
                                     if (mouse.modifiers & Qt.ControlModifier)
-                                        win.chosen=found ? current.filter(m=>m.url.toString()!==modelData.url.toString()) : current.concat([modelData])
+                                        win.chosen=found ? current.filter(m=>win.assetKey(m)!==win.assetKey(modelData)) : current.concat([modelData])
                                     else if (!found || current.length===1) win.chosen=[modelData]
                                 }
                                 onPositionChanged: mouse=>{
                                     if (!pressed) return
                                     if (Math.abs(mouse.x-initial.x)+Math.abs(mouse.y-initial.y)>6) dragging=true
-                                    if (dragging) win.hoverFrame=destination(mouse)
+                                    if (dragging) {
+                                        win.dragX=mapToItem(ruler,mouse.x,mouse.y).x
+                                        win.hoverLane=visualRows.laneAt(this,mouse.x,mouse.y)
+                                        win.hoverFrame=destination(mouse)
+                                    }
                                 }
                                 onReleased: mouse=>{
                                     const frame=destination(mouse)
                                     if (dragging && frame>=0) win.addChosen(frame,visualRows.laneAt(this,mouse.x,mouse.y))
                                     else if (!dragging && !(mouse.modifiers & Qt.ControlModifier))
-                                        win.sourceView=ed.previewAsset(modelData.url,sourceMonitor)
+                                        {win.sourceView=ed.previewAsset(modelData.url,sourceMonitor); if(modelData.page!==undefined) sourceMonitor.seek(modelData.page*150)}
                                     win.hoverFrame=-1
                                 }
                                 onCanceled: win.hoverFrame=-1
                             }
                         }
                     }
-                    Action {visible:win.chosen.length===1 && !!win.chosen[0].pages;text:"Choisir une page…";onClicked:{pagePicker.asset=win.chosen[0];pagePicker.open()}}
+                    Action {visible:win.chosen.length===1 && !!win.chosen[0].motion;text:"Extraire la séquence animée…";onClicked:motionFile.open()}
+                    Action {visible:win.chosen.length===1 && !!win.chosen[0].pages;text:win.expandedDoc===win.chosen[0]?.url.toString()?"Masquer les pages":"Afficher les pages";onClicked:win.expandedDoc=win.expandedDoc===win.chosen[0].url.toString()?"":win.chosen[0].url.toString()}
                     Action {visible:win.chosen.length===1 && /\.(pptx?|ppsx?)$/i.test(win.chosen[0].url.toString());enabled:!ed.busy;text:"Version animée…";onClicked:{derived.animated=true;derived.open()}}
                     Action {visible:win.chosen.length===1 && win.chosen[0].image.toString()!=="";enabled:!ed.busy;text:"Détourer…";onClicked:{derived.animated=false;derived.open()}}
                     Action {visible:win.chosen.length===1 && win.chosen[0].image.toString()!=="";enabled:!ed.busy;text:"Vitesse et couleur…";onClicked:effects.open()}
@@ -475,13 +503,25 @@ ApplicationWindow {
                 }
             }
             Card {Layout.preferredWidth: Math.min(230,win.width*0.19); Layout.fillHeight: true
-                ColumnLayout {anchors.fill: parent; anchors.margins: 16; spacing: 12
+                ScrollView {
+                    id: inspector
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    clip: true
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ColumnLayout {
+                        width: inspector.availableWidth-10
+                        spacing: 6
                     Cap {text: "Propriétés"}
                     Txt {text: "Source"; font.weight: Font.DemiBold}
                     Txt {text: ed.description||"—"; color: win.soft; Layout.fillWidth: true; wrapMode: Text.Wrap}
                     Rectangle {Layout.fillWidth: true; height: 1; color: "#383838"}
                     Txt {text: "Export"; font.weight: Font.DemiBold}
                     ComboBox {id:outputType; model:["mp4","gif","wav"]; Layout.fillWidth:true}
+                    ComboBox {id:hdrProfile;visible:outputType.currentText==="mp4";model:["SDR · H.264","HDR PQ · AV1 10 bits"];Layout.fillWidth:true}
+                    ComboBox {visible:outputType.currentText!=="wav";model:["16:9","9:16","1:1","Personnalisé"]; currentIndex:3
+                        onActivated:i=>{if(i<3){outW.value=i===0?1920:1080;outH.value=i===1?1920:1080}}}
                     GridLayout {
                         columns:2
                         visible:outputType.currentText!=="wav"
@@ -489,13 +529,21 @@ ApplicationWindow {
                         Txt {text:"Hauteur"} SpinBox {id:outH;from:2;to:4096;stepSize:2;value:1080;editable:true}
                         Txt {text:"Images/s"} SpinBox {id:outFps;from:1;to:60;value:30;editable:true}
                         Txt {text:"Mbit/s";visible:rate.visible} SpinBox {id:rate;from:1;to:100;value:8;editable:true;visible:outputType.currentText==="mp4"}
-                    }                    Item {Layout.fillHeight: true}
+                    }
+                    }
                 }
             }
         }
         Card {id: workspace; Layout.fillWidth: true; Layout.preferredHeight: 208 + Math.min(ed.audioTracks.length,2)*34 + Math.min(ed.visualTracks.length,2)*34
+            Rectangle {
+                visible:ed.count>0 && ed.cursor>=win.viewStart && ed.cursor<win.viewStart+win.span
+                x:ruler.parent.x+ruler.x+ruler.width*(ed.cursor-win.viewStart)/win.span
+                y:ruler.parent.y+ruler.y
+                width:2; height:(audioRows.visible?audioRows.y+audioRows.height:track.y+track.height)-ruler.y
+                color:win.ink; z:3
+            }
             ColumnLayout {anchors.fill: parent; anchors.margins: 14; spacing: 7
-                RowLayout {Layout.fillWidth: true; Cap {text:win.hoverFrame>=0 ? "Déposer à " + win.tc(win.hoverFrame) : "Montage"} Item {Layout.fillWidth:true}
+                RowLayout {Layout.fillWidth: true; Cap {text:win.hoverFrame>=0 ? "Piste "+win.hoverLane+" · "+win.tc(win.hoverFrame) : "Montage"} Item {Layout.fillWidth:true}
                     Action {text:"−";implicitWidth:32;onClicked:win.changeZoom(0.5)}
                     Action {text:"+";implicitWidth:32;onClicked:win.changeZoom(2)}
                     Action {text:win.magnetic?"Aimant actif":"Aimant inactif";onClicked:win.magnetic=!win.magnetic}
@@ -504,6 +552,12 @@ ApplicationWindow {
                     Action {text:"Sortie  [O]"; enabled: ed.count>0 && !ed.busy; onClicked: ed.mark(false)}
                 }
                 Item {
+                    Rectangle {
+                        visible:win.hoverFrame>=0
+                        x:(win.hoverFrame-win.viewStart)*parent.width/win.span
+                        width:Math.max(3,Math.min(parent.width-x,win.chosen.reduce((n,a)=>n+(a.frames||0),0)*parent.width/win.span))
+                        height:parent.height;color:"#554e756b";border.color:win.mint;z:2
+                    }
                     id: ruler
                     Layout.fillWidth: true; Layout.preferredHeight: 24
                     readonly property int divisions: Math.max(2, Math.floor(width / 130))
@@ -530,7 +584,7 @@ ApplicationWindow {
                 }
                 ClipRows { id:visualRows; visual: true }
                 Rectangle {id: track; objectName:"track"; Layout.fillWidth:true; Layout.fillHeight:true; color:"#292929"; radius:4; clip:true
-                    Rectangle {visible: ed.count>0; x:track.width*ed.first/Math.max(1,win.span); width:track.width*(ed.limit-ed.first)/Math.max(1,win.span); height:parent.height; color:"#50504d"; border.color:win.mint; radius:4}
+                    Rectangle {visible: ed.count>0; x:track.width*(ed.first-win.viewStart)/Math.max(1,win.span); width:track.width*(ed.limit-ed.first)/Math.max(1,win.span); height:parent.height; color:"#50504d"; border.color:win.mint; radius:4}
                     Repeater {
                         model: ed.audioOnly ? [] : ed.segmentStarts
                         delegate: Item {
@@ -555,7 +609,7 @@ ApplicationWindow {
                         }
                     }
                     Txt {anchors.centerIn:parent; visible: !ed.count; text:"Glissez un média ici"; color:win.soft}
-                    Rectangle {visible: ed.count>0; x:(track.width-2)*(ed.cursor-win.viewStart)/Math.max(1,win.span-1); width:2; height:parent.height; color:"#eeeeea"}
+
                     MouseArea {
                         anchors.fill: parent
                         enabled: ed.count > 0 && !ed.busy && !ed.audioOnly
@@ -594,7 +648,7 @@ ApplicationWindow {
                         onDoubleClicked: mouse => { if (ed.baseFrames) ed.splitAt(frameAt(mouse.x)) }
                     }
                 }
-                ClipRows { visual: false }
+                ClipRows { id:audioRows; visual: false }
                 RowLayout {Layout.fillWidth:true
                     Txt {text:win.tc(ed.first)+"   →   "+win.tc(ed.limit); color:win.soft; font.family:"Consolas"; font.pixelSize:12}
                     Item {Layout.fillWidth:true}

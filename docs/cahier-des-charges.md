@@ -104,4 +104,12 @@ Travaille dans le dépôt existant, préserve les changements locaux et réutili
 
 La recette automatisée exerce un glisser-déposer avec la souris dans la fenêtre Qt. Elle vérifie ensuite plusieurs opérations via le contrôleur de l’éditeur, notamment l’insertion, l’annulation, le détachement et la sauvegarde. Des essais distincts ont porté sur la transcription française locale, le rendu PowerPoint et un export 4K à 60 i/s.
 
-La sélection et le déplacement groupé de clips déjà sur les pistes, le choix fixe/animé des photos de téléphone et la sortie HDR demandent encore du développement. La fidélité de bout en bout sur les originaux mobiles, les captures avec périphériques physiques, les mesures sur la configuration cible et le premier démarrage sur un Windows vierge hors ligne restent à qualifier. La recette complète de première livraison reste ouverte.
+Ctrl + clic sélectionne plusieurs clips. Leur déplacement horizontal conserve les écarts et s’annule en une opération. Le double-clic coupe aussi un son détaché. Les essais du contrôleur vérifient ces opérations et la conservation des identifiants après annulation. Le déplacement groupé refuse une collision avec un visuel extérieur au groupe sur une même piste.
+
+Dans la bibliothèque, « Afficher les pages » déplie un document. Les pages peuvent être sélectionnées dans l’ordre souhaité avec Ctrl. Sur un PDF synthétique, la première page prolongée à six secondes est encore visible à 5,5 s. La seconde apparaît à 6 s dans le fichier exporté.
+
+« Extraire la séquence animée » crée un MP4 depuis un MOV homonyme ou une séquence intégrée dans un JPEG avec marqueur de mouvement. Les essais ont utilisé des fichiers synthétiques. Le rapprochement par nom peut proposer une vidéo homonyme indépendante.
+
+Le profil HDR encode en AV1 10 bits PQ BT.2020. Sur une mire PQ identifiée en entrée, le pic mesuré reste à 937 sur 1 023 et la sortie contient 60 images en une seconde. L’éditeur utilise une base temporelle de 30 images par seconde. Une source sans indication de transfert est traitée comme SDR.
+
+La recette complète reste ouverte. Les essais sur les originaux mobiles, les animations et minutages de présentations complexes, les captures physiques, les performances sur i5-10400F et RTX 3060 et le premier démarrage sur Windows vierge hors ligne restent à réaliser. Le poste de vérification utilise un Ryzen 5 5600X et une Radeon RX 6650 XT. Les modèles se limitent à des séquences de titres et les transitions aux fondus. Le décodage de certains médias et la création des miniatures peuvent encore bloquer l’interface.

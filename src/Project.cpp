@@ -18,10 +18,10 @@ QJsonObject Editor::snapshot() const {
     for (const auto &item : library)
         sources.append(item.toMap().value("url").toUrl().toLocalFile());
     for (const auto &l : layers)
-        clips.append(QJsonObject{{"source",l.original},{"at",l.offset},{"in",l.in},{"length",l.length},
-                                 {"audio",l.audio},{"size",l.size},{"x",l.x},{"y",l.y},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane},{"fade",l.fade}});
+        clips.append(QJsonObject{{"id",l.id},{"source",l.original},{"at",l.offset},{"in",l.in},{"length",l.length},
+                                 {"audio",l.audio},{"size",l.size},{"x",l.x},{"y",l.y},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane},{"fixedFrame",l.fixedFrame},{"fade",l.fade}});
     for (const auto &s : sounds)
-        audio.append(QJsonObject{{"source",s.path},{"at",s.offset},{"in",s.in},{"length",s.length},{"gain",s.gain},{"fade",s.fade}});
+        audio.append(QJsonObject{{"id",s.id},{"source",s.path},{"at",s.offset},{"in",s.in},{"length",s.length},{"gain",s.gain},{"fade",s.fade}});
     return {{"version",1},{"sources",sources},{"visual",clips},{"audio",audio},
             {"captions",QJsonArray::fromVariantList(captions)},{"cursor",pos},{"first",start},{"limit",end}};
 }
@@ -137,12 +137,17 @@ bool Editor::restore(const QJsonObject &state) {
                 auto &l=layers.last(); l.in=in; l.length=length; l.size=std::clamp(c["size"].toInt(100),10,100); l.audio=c["audio"].toBool();
                 l.x=std::clamp(c["x"].toDouble(.5),0.,1.); l.y=std::clamp(c["y"].toDouble(.5),0.,1.);
                 l.rotation=std::clamp(c["rotation"].toInt(),-180,180); l.opacity=std::clamp(c["opacity"].toInt(100),0,100); l.crop=std::clamp(c["crop"].toInt(),0,90);
-                l.lane=c["lane"].toInt(l.lane);
+                if (assets[key].document) {
+                    l.fixedFrame=std::clamp(c["fixedFrame"].toInt(-1),-1,mlt_producer_get_length(l.reader)-1);
+                    const auto pages=assets[key].pages;
+                    if (l.fixedFrame>=0 && l.fixedFrame/150<pages.size()) l.thumb=pages.at(l.fixedFrame/150).toUrl();
+                }
+                l.id=c["id"].toString(l.id); l.lane=c["lane"].toInt(l.lane);
                 l.fade=std::clamp(c["fade"].toInt(),0,length/2);
             } else {
                 if (!assets[key].soundOnly && !addAudio(key)) return false;
                 auto &s=sounds.last(); s.in=in; s.offset=offset; s.length=length; s.gain=std::clamp(c["gain"].toInt(100),0,200);
-                s.fade=std::clamp(c["fade"].toInt(),0,length/2);
+                s.id=c["id"].toString(s.id); s.fade=std::clamp(c["fade"].toInt(),0,length/2);
             }
         }
     }
@@ -212,11 +217,15 @@ bool Editor::insertSource(const QUrl &url,int frame,int lane) {
     restoring=true; relocateVisual(layers.size()-1,frame,lane); restoring=false;
     return true;
 }
-bool Editor::placePage(const QUrl &url,int page,int frame) {
-    if (page<0 || !assets.value(url.toLocalFile()).document || !placeSource(url,frame)) return false;
+bool Editor::placePage(const QUrl &url,int page,int frame,int lane) {
+    if (page<0 || page>=assets.value(url.toLocalFile()).pages.size() || !placeSource(url,frame)) return false;
     auto &l=layers.last();
-    l.in=std::min(page*150,l.length-1); l.length=std::min(150,l.length-l.in);
-    updateDuration();showFrame(false);emit mediaChanged();emit changed();return true;
+    l.fixedFrame=std::min(page*150,l.length-1);
+    l.length=150;
+    l.thumb=assets[url.toLocalFile()].pages.value(page,l.thumb).toUrl();
+    const bool previous=restoring; restoring=true;
+    relocateVisual(layers.size()-1,frame,lane); restoring=previous;
+    return true;
 }
 void Editor::relocateVisual(int index,int frame,int lane) {
     if (busy() || index<0 || index>=layers.size()) return;
@@ -259,7 +268,7 @@ void Editor::copyClip(bool visual,int i) {
 }
 void Editor::pasteClip(int frame) {
     if (clipboardClip.isEmpty() || busy()) return;
-    auto c=clipboardClip; c["at"]=std::max(0,frame);
+    auto c=clipboardClip; c["id"]=QUuid::createUuid().toString(); c["at"]=std::max(0,frame);
     auto doc=snapshot();
     const QString key=clipboardVisual?"visual":"audio";
     auto list=doc[key].toArray();

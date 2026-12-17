@@ -53,8 +53,54 @@ def pages(source, scratch):
             yield ImageOps.exif_transpose(image).convert("RGB")
 
 
+def motion_part(source):
+    """Locate a paired MOV or a JPEG motion payload with an ISO media header."""
+    import mmap
+    if source.suffix.lower() not in {".jpg", ".jpeg", ".heic", ".heif"}:
+        return None
+    companion = source.with_suffix(".mov")
+    if companion.is_file():
+        return companion, 0
+    if source.suffix.lower() not in {".jpg", ".jpeg"}:
+        return None
+    with source.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data[:2] != bytes.fromhex("ffd8"):
+            return None
+        marker = data.find(b"MotionPhoto_Data")
+        if marker < 0 and not any(tag in data[:262144] for tag in
+                                  (b"MotionPhoto", b"MicroVideo", b"video/mp4")):
+            return None
+        pos = max(4, marker)
+        while (pos := data.find(b"ftyp", pos)) >= 0:
+            length = int.from_bytes(data[pos-4:pos], "big")
+            if 16 <= length <= 4096 and data[pos-4+length+4:pos-4+length+8] in (
+                    b"free", b"wide", b"mdat", b"moov", b"skip", b"uuid", b"moof"):
+                return source, pos-4
+            pos += 4
+    return None
+
+
+def extract_motion(source, output, ffmpeg):
+    import shutil
+    part = motion_part(source)
+    if not part:
+        raise ValueError("Aucune composante animée disponible.")
+    path, offset = part
+    with tempfile.TemporaryDirectory() as work:
+        if offset:
+            embedded = Path(work) / "motion.mp4"
+            with path.open("rb") as stream, embedded.open("wb") as target:
+                stream.seek(offset)
+                shutil.copyfileobj(stream, target)
+            path = embedded
+        subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0",
+                        "-map", "0:a:0?", "-c", "copy", output], check=True)
+
+
 def convert(source, output, ffmpeg):
     with tempfile.TemporaryDirectory() as work:
+        if motion_part(source):
+            print('motion=1', flush=True)
         images = pages(source, Path(work))
         first = next(images)
         first.thumbnail((1920, 1920), Image.Resampling.LANCZOS)
@@ -133,7 +179,9 @@ def animate(source, output):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--cutout":
+    if sys.argv[1] == "--motion":
+        extract_motion(Path(sys.argv[2]), *sys.argv[3:])
+    elif sys.argv[1] == "--cutout":
         cutout(*sys.argv[2:])
     elif sys.argv[1] == "--animate":
         animate(*sys.argv[2:])

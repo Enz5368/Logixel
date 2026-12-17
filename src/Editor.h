@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <QUrl>
+#include <QUuid>
 #include <framework/mlt.h>
 #include <windows.h>
 #include <mmsystem.h>
@@ -53,6 +54,8 @@ public:
     QVariantList visualTracks() const;
     Q_INVOKABLE void moveTrack(bool visual, int index, int frame);
     Q_INVOKABLE void removeVisual(int index);
+    Q_INVOKABLE void moveSelection(const QStringList &ids,int delta);
+    Q_INVOKABLE void splitAudio(int index,int frame);
     Q_INVOKABLE void splitVisual(int index,int frame);
     Q_INVOKABLE void splitPreview();
     QUrl linkedWave() const { return waves.value(source); }
@@ -64,7 +67,7 @@ public:
     Q_INVOKABLE bool importSource(const QUrl &url);
     Q_INVOKABLE bool placeSource(const QUrl &url,int frame);
     Q_INVOKABLE bool insertSource(const QUrl &url,int frame,int lane);
-    Q_INVOKABLE bool placePage(const QUrl &url,int page,int frame);
+    Q_INVOKABLE bool placePage(const QUrl &url,int page,int frame,int lane=0);
     Q_INVOKABLE bool previewAsset(const QUrl &url,Editor *monitor);
     Q_INVOKABLE void copyClip(bool visual,int index);
     Q_INVOKABLE void pasteClip(int frame);
@@ -81,7 +84,7 @@ public:
     Q_INVOKABLE void removeCaption(int index);
     Q_INVOKABLE bool importSrt(const QUrl &file);
     Q_INVOKABLE void transcribe();
-    Q_INVOKABLE void generateMedia(const QUrl &asset,const QUrl &destination,bool animated);
+    Q_INVOKABLE void generateMedia(const QUrl &asset,const QUrl &destination,bool animated,bool motion=false);
     Q_INVOKABLE void effectMedia(const QUrl &asset,const QUrl &destination,double speed,double saturation,double contrast);
     Q_INVOKABLE void fadeClip(bool visual,int index,int frames);
     Q_INVOKABLE void applyTemplate(int type);
@@ -89,7 +92,7 @@ public:
     Q_INVOKABLE void seek(int frame);
     Q_INVOKABLE void toggle();
     Q_INVOKABLE void mark(bool entry);
-    Q_INVOKABLE bool render(const QUrl &destination,bool full=false,int width=0,int height=0,int fps=30,int mbps=8);
+    Q_INVOKABLE bool render(const QUrl &destination,bool full=false,int width=0,int height=0,int fps=30,int mbps=8,bool hdrOutput=false);
     Q_INVOKABLE void adjustTrack(bool visual,int index,int percentage);
     Q_INVOKABLE void transformClip(int index,double x,double y,int size,int rotation,int opacity,int crop);
     Q_INVOKABLE void cancel();
@@ -110,7 +113,7 @@ private:
     void prepareWave(const QString &path);
     QHash<QString,QUrl> waves;
     QSet<QString> pendingWaves;
-    struct Sound { QString path; mlt_producer reader; int length; int offset=0; int gain=100; int in=0; int fade=0; };
+    struct Sound { QString path; mlt_producer reader; int length; int offset=0; int gain=100; int in=0; int fade=0; QString id=QUuid::createUuid().toString(); };
     struct Layer {
         QString path, name;
         mlt_profile profile;
@@ -124,7 +127,9 @@ private:
         double x=0.5,y=0.5;
         int rotation=0,opacity=100,crop=0;
         int lane=0;
+        int fixedFrame=-1;
         int fade=0;
+        QString id=QUuid::createUuid().toString();
     };
     QList<Layer> layers;
     QVariantList library;
@@ -132,9 +137,9 @@ private:
     QHash<QString,QImage> captionImages;
     QString captionFile(const QVariantMap &caption);
     bool ensureCanvas();
-    struct Asset {QString path,codec; int w,h; bool audio,soundOnly,document;};
+    struct Asset {QString path,codec; int w,h; bool audio,soundOnly,document; QVariantList pages;};
     QHash<QString,Asset> assets;
-    bool cataloguing=false;
+    bool cataloguing=false,pendingMotion=false;
     QJsonObject snapshot() const;
     bool restore(const QJsonObject &state);
     bool restoring=false;
@@ -176,6 +181,7 @@ private:
     bool generating=false;
     QProcess recorder;
     QString captureTarget,captureTemp;
+    int voicePosition=-1;
     QImage picture;
     HWAVEOUT device{};
     std::list<Packet> packets;

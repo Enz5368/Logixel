@@ -49,8 +49,11 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
     });
     connect(&recorder,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
         if (code==0 && status==QProcess::NormalExit && QFile::rename(captureTemp,captureTarget)) {
-            if (!busy()) importSource(QUrl::fromLocalFile(captureTarget));
-            message="Capture enregistrée · "+captureTarget;
+            const auto url=QUrl::fromLocalFile(captureTarget);
+            const bool imported=!busy() && importSource(url);
+            if (voicePosition>=0 && imported && placeSource(url,voicePosition))
+                message="Voix off ajoutée au montage.";
+            else message="Capture enregistrée · "+captureTarget;
         } else {
             message="Capture interrompue : "+QString::fromUtf8(recorder.readAllStandardError()).right(320);
             if (!QFileInfo::exists(captureTarget) && QFileInfo(captureTemp).size()>0) message+=" · "+captureTemp;
@@ -79,6 +82,7 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
     connect(&encoder,&QProcess::readyReadStandardOutput,this,[this] {
         while (encoder.canReadLine()) {
             const auto line=encoder.readLine().trimmed();
+            if (pendingDocument && line=="motion=1") pendingMotion=true;
             if (pendingDocument && line.startsWith("size=")) {
                 const auto dimensions=line.mid(5).split('x');
                 if (dimensions.size()==2) {
@@ -145,6 +149,7 @@ bool Editor::record(const QString &mode,const QString &camera,const QString &mic
     if (recording() || busy() || !url.isLocalFile()) return false;
     const bool voice=mode=="Voix off", webcam=mode=="Webcam";
     if ((voice && micro.isEmpty()) || (webcam && camera.isEmpty())) {error("Sélectionnez un périphérique."); return false;}
+    voicePosition=voice?pos:-1;
     captureTarget=url.toLocalFile();
     QString suffix=voice?".wav":".mp4";
     if (!captureTarget.endsWith(suffix,Qt::CaseInsensitive)) captureTarget+=suffix;
@@ -167,7 +172,7 @@ bool Editor::open(const QUrl &url) {
     if (busy()) return false;
     if (!cataloguing) stop();
     const auto path=url.toLocalFile();
-    pendingDocument = false;
+    pendingDocument = false; pendingMotion=false;
     static const QStringList visuals = QString("jpg jpeg png bmp webp tif tiff heic heif avif gif ico pdf ppt pptx pps ppsx odp dng cr2 cr3 nef arw raf rw2").split(' ');
     if (visuals.contains(QFileInfo(path).suffix().toLower())) {
         pendingDocument = true;
@@ -246,6 +251,7 @@ bool Editor::loadVideo(const QString &path,const QString &original,int w,int h,c
         }
         remember(original,thumb);
         auto item=library.last().toMap();
+        item["motion"]=document && pendingMotion;
         item["frames"]=mlt_producer_get_length(next);
         const QString ext=QFileInfo(original).suffix().toLower();
         if (QStringList{"pdf","ppt","pptx","pps","ppsx","odp"}.contains(ext)) {
@@ -258,7 +264,7 @@ bool Editor::loadVideo(const QString &path,const QString &original,int w,int h,c
             item["pages"]=pages;
         }
         library.last()=item;
-        assets.insert(original,{path,codec,w,h,audio,soundOnly,document});
+        assets.insert(original,{path,codec,w,h,audio,soundOnly,document,item["pages"].toList()});
         mlt_producer_close(next); mlt_profile_close(nextProfile);
         message="Média ajouté à la bibliothèque.";
         emit mediaChanged(); emit changed(); return true;
@@ -351,13 +357,13 @@ bool Editor::ensureCanvas() {
 QVariantList Editor::audioTracks() const {
     QVariantList tracks;
     for (const auto &s : sounds)
-        tracks << QVariantMap{{"name",QFileInfo(s.path).fileName()},{"frames",s.length},{"offset",s.offset},{"wave",waves.value(s.path)}};
+        tracks << QVariantMap{{"id",s.id},{"name",QFileInfo(s.path).fileName()},{"frames",s.length},{"offset",s.offset},{"wave",waves.value(s.path)}};
     return tracks;
 }
 QVariantList Editor::visualTracks() const {
     QVariantList tracks;
     for (const auto &l : layers)
-        tracks << QVariantMap{{"name",l.name},{"frames",l.length},{"offset",l.offset},{"thumb",l.thumb},{"audio",l.audio},
+        tracks << QVariantMap{{"id",l.id},{"name",l.name},{"frames",l.length},{"offset",l.offset},{"thumb",l.thumb},{"audio",l.audio},
                               {"wave",waves.value(l.original)},{"in",l.in},{"sourceFrames",mlt_producer_get_length(l.reader)},{"aspect",double(l.profile->width)/l.profile->height},
                               {"x",l.x},{"y",l.y},{"size",l.size},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane}};
     return tracks;
@@ -394,11 +400,50 @@ void Editor::splitVisual(int index,int frame) {
     if (!right.profile) return;
     right.reader=mlt_factory_producer(right.profile,"loader",right.path.toUtf8().constData());
     if (!right.reader) {mlt_profile_close(right.profile); return;}
+    right.id=QUuid::createUuid().toString();
     right.in+=distance; right.length-=distance; right.offset=frame;
     checkpoint();
     layers[index].length=distance;
     layers.insert(index+1,right);
     seek(frame); emit mediaChanged();
+}
+void Editor::splitAudio(int index,int frame) {
+    if (busy() || index<0 || index>=sounds.size()) return;
+    auto right=sounds[index];
+    const int distance=frame-right.offset;
+    if (distance<=0 || distance>=right.length) return;
+    right.reader=mlt_factory_producer(soundProfile,"loader",right.path.toUtf8().constData());
+    if (!right.reader) return;
+    checkpoint(); stop();
+    right.id=QUuid::createUuid().toString();
+    right.offset=frame; right.in+=distance; right.length-=distance;
+    sounds[index].length=distance;
+    sounds.insert(index+1,right);
+    seek(frame); emit mediaChanged();
+}
+
+void Editor::moveSelection(const QStringList &ids,int delta) {
+    if (busy() || !delta || ids.isEmpty()) return;
+    int first=INT_MAX, last=0;
+    auto bounds=[&](const auto &clips) {
+        for (const auto &c:clips) if (ids.contains(c.id)) {
+            first=std::min(first,c.offset); last=std::max(last,c.offset+c.length);
+        }
+    };
+    bounds(layers); bounds(sounds);
+    if (first==INT_MAX) return;
+    delta=std::clamp(delta,-first,INT_MAX-last);
+    if (!delta) return;
+    // Keep an unselected clip on the same visual track intact.
+    for (const auto &c:layers) if (ids.contains(c.id))
+        for (const auto &other:layers) if (c.lane==other.lane && !ids.contains(other.id)
+            && c.offset+delta<other.offset+other.length && other.offset<c.offset+delta+c.length) {
+            error("La sélection chevauche un clip sur cette piste."); return;
+        }
+    checkpoint(); stop();
+    for (auto &c:layers) if (ids.contains(c.id)) c.offset+=delta;
+    for (auto &c:sounds) if (ids.contains(c.id)) c.offset+=delta;
+    updateDuration(); showFrame(false); emit mediaChanged(); emit changed();
 }
 void Editor::removeVisual(int index) {
     if (busy() || index<0 || index>=layers.size()) return;
@@ -482,7 +527,7 @@ bool Editor::showFrame(bool sound) {
         for (const auto &l : layers) {
             const int local=pos-l.offset;
             if (local<0 || local>=l.length) continue;
-            auto image=readLayer(l.reader,l.profile,std::min(local+l.in,mlt_producer_get_length(l.reader)-1));
+            auto image=readLayer(l.reader,l.profile,l.fixedFrame>=0?l.fixedFrame:std::min(local+l.in,mlt_producer_get_length(l.reader)-1));
             int dx=image.width()*l.crop/200,dy=image.height()*l.crop/200;
             QRect sourceRect=image.rect().adjusted(dx,dy,-dx,-dy);
             QSize targetSize=sourceRect.size().scaled(picture.size()* (l.size/100.0),Qt::KeepAspectRatio);
@@ -599,7 +644,7 @@ void Editor::splitAt(int frame) {
     emit segmentsChanged();
     emit changed();
 }
-bool Editor::render(const QUrl &destination,bool full,int width,int height,int fps,int mbps) {
+bool Editor::render(const QUrl &destination,bool full,int width,int height,int fps,int mbps,bool hdrOutput) {
     if (!producer || busy()) return false;
     stop();
     target=destination.toLocalFile();
@@ -651,27 +696,35 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
         videoMap=QString::number(inputIndex++)+":v:0";
     }
     const double ratio=double(profile->display_aspect_num)/profile->display_aspect_den;
-    const int boxW=ratio>=1?1920:1080, boxH=ratio>=1?1080:1920;
+    const int boxW=width?width:(ratio>=1?1920:1080), boxH=height?height:(ratio>=1?1080:1920);
     const int w=std::max(2,2*int(std::min(double(boxW),boxH*ratio)/2));
     const int h=std::max(2,2*int(std::min(double(boxH),boxW/ratio)/2));
     QString scale=QString("scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1").arg(w).arg(h);
-    filters << "["+videoMap+"]fps=30,"+(hdr && start<baseFrames?toneMap:QString())+scale+",tpad=stop_mode=add:stop_duration="+QString::number(std::max(0,end-baseFrames)/30.0,'f',8)+"[base]";
+    hdrOutput=hdrOutput && !gif && !wav;
+    // Convert each layer into the same PQ working space before compositing.
+    auto colour=[&](bool highRange) -> QString {
+        if (!hdrOutput) return highRange?toneMap:QString();
+        const QString defaults=highRange?"":"pin=709:tin=709:min=709:";
+        return "zscale="+defaults+"p=2020:t=smpte2084:m=2020_ncl:r=limited:npl=100,format=yuv420p10le,";
+    };
+    filters << "["+videoMap+"]fps=30,"+colour(hdr && start<baseFrames)+scale+",tpad=stop_mode=add:stop_duration="+QString::number(std::max(0,end-baseFrames)/30.0,'f',8)+"[base]";
     QString composite="base";
     for (const auto &l : layers) {
         if (l.offset>=end || l.offset+l.length<=start) continue;
-        const int sourceFrames=mlt_producer_get_length(l.reader);
-        const int sourceStart=std::min(sourceFrames-1,l.in+std::max(0,start-l.offset));
+        const int sourceFrames=l.fixedFrame>=0?l.fixedFrame+1:mlt_producer_get_length(l.reader);
+        const int sourceStart=l.fixedFrame>=0?l.fixedFrame:std::min(sourceFrames-1,l.in+std::max(0,start-l.offset));
         const int idx=inputIndex++;
         const int duration=std::min(end,l.offset+l.length)-std::max(start,l.offset);
-        args << "-ss" << QString::number(sourceStart/30.,'f',8) << "-t" << QString::number(duration/30.,'f',8) << "-i" << l.path;
+        const bool hdrLayer=l.original!=l.path && !assets.value(l.original).document;
+        args << "-ss" << QString::number(sourceStart/30.,'f',8) << "-t" << QString::number((l.fixedFrame>=0?1:duration)/30.,'f',8) << "-i" << (hdrLayer?l.original:l.path);
         const int delay=std::max(0,l.offset-start);
         const QString layerScale=QString("scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1")
             .arg(std::max(2,2*(w*l.size/200))).arg(std::max(2,2*(h*l.size/200)));
-        QString geometry;
-        if (l.crop) geometry=QString("crop=iw*%1:ih*%1,").arg(1.-l.crop/100.);
+        QString geometry=colour(hdrLayer);
+        if (l.crop) geometry+=QString("crop=iw*%1:ih*%1,").arg(1.-l.crop/100.);
         geometry+=layerScale;
         if (l.rotation || l.opacity!=100) {
-            geometry+=QString(",format=rgba,colorchannelmixer=aa=%1").arg(l.opacity/100.);
+            geometry+=QString(hdrOutput?",format=gbrap16le,colorchannelmixer=aa=%1":",format=rgba,colorchannelmixer=aa=%1").arg(l.opacity/100.);
             if (l.rotation) geometry+=QString(",rotate=%1*PI/180:ow=rotw(%1*PI/180):oh=roth(%1*PI/180):c=none").arg(l.rotation);
         }
         QString fadeFilter;
@@ -679,7 +732,7 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
             .arg(std::max(0,start-l.offset)/30.).arg(l.fade/30.).arg((l.length-l.fade)/30.);
         filters << QString("[%1:v:0]fps=30,%2,tpad=stop_mode=clone:stop_duration=%4,trim=end_frame=%5,%6setpts=PTS-STARTPTS+%3/(30*TB)[layer%1]").arg(idx).arg(geometry).arg(delay).arg(std::max(0,duration-sourceFrames+sourceStart)/30.,0,'f',8).arg(duration).arg(fadeFilter);
         QString next="comp"+QString::number(idx);
-        filters << QString("[%1][layer%2]overlay=W*%5-w/2:H*%6-h/2:eof_action=pass:enable='gte(n,%3)'[%4]").arg(composite).arg(idx).arg(delay).arg(next).arg(l.x).arg(l.y);
+        filters << QString("[%1][layer%2]overlay=x=W*%5-w/2:y=H*%6-h/2:eof_action=pass:enable='gte(n,%3)'[%4]").arg(composite).arg(idx).arg(delay).arg(next).arg(l.x).arg(l.y);
         composite=next;
         if (l.audio) addSound(idx,l.offset,100,l.fade,l.length);
     }
@@ -692,6 +745,9 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
         QString next="title"+QString::number(idx);
         filters << QString("[%1][text%2]overlay=enable='between(n,%3,%4)'[%5]").arg(composite).arg(idx).arg(std::max(0,at-start)).arg(limit-start-1).arg(next);
         composite=next;
+    }
+    if (hdrOutput) {
+        for (auto &filter:filters) filter.replace("overlay=","overlay=format=yuv420p10:");
     }
     if (wav) filters.clear();
     else if (width && height) {
@@ -709,9 +765,12 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
         args << "-c:a" << "pcm_s16le";
         if (!speechWav.isEmpty()) args << "-ar" << "16000" << "-ac" << "1";
     }
+    else if (hdrOutput) args << QStringList{"-pix_fmt","yuv420p10le","-c:v","libsvtav1","-preset","10",
+        "-b:v",QString::number(mbps)+"M","-color_primaries","bt2020","-color_trc","smpte2084","-colorspace","bt2020nc",
+        "-c:a","aac","-b:a","192k","-movflags","+faststart"};
     else if (gif) args << "-loop" << "0";
     else args << QStringList{"-pix_fmt","yuv420p","-c:v","libopenh264","-b:v",QString::number(mbps)+"M","-c:a","aac","-b:a","192k","-movflags","+faststart"};
-    if (hdr) args << "-color_primaries" << "bt709" << "-color_trc" << "bt709" << "-colorspace" << "bt709";
+    if (hdr && !hdrOutput) args << "-color_primaries" << "bt709" << "-color_trc" << "bt709" << "-colorspace" << "bt709";
     args << temporary;
     encoder.start(tool("ffmpeg"),args); emit changed(); return true;
 }
@@ -725,21 +784,22 @@ void Editor::transcribe() {
     speechWav=proxyDir.filePath(QUuid::createUuid().toString()+".wav");
     if (!render(QUrl::fromLocalFile(speechWav),true)) speechWav.clear();
 }
-void Editor::generateMedia(const QUrl &url,const QUrl &destination,bool animated) {
+void Editor::generateMedia(const QUrl &url,const QUrl &destination,bool animated,bool motion) {
     const auto key=url.toLocalFile();
     if (busy() || !assets.contains(key) || !destination.isLocalFile()) return;
-    const auto asset=assets.value(key); const QString suffix=animated?".mp4":".mov";
+    const auto asset=assets.value(key); const QString suffix=(animated || motion)?".mp4":".mov";
     target=destination.toLocalFile(); if (!target.endsWith(suffix,Qt::CaseInsensitive)) target+=suffix;
     if (QFileInfo::exists(target)) {error("Choisissez un nouveau nom pour ce média.");return;}
     temporary=QFileInfo(target).dir().filePath(".media-"+QUuid::createUuid().toString()+suffix);
     QStringList args;
-    if (animated) args<<"--animate"<<key<<temporary;
+    if (motion) args<<"--motion"<<key<<temporary<<tool("ffmpeg");
+    else if (animated) args<<"--animate"<<key<<temporary;
     else args<<"--cutout"<<asset.path<<temporary<<tool("ffmpeg")<<qEnvironmentVariable("LOGIXEL_MASK",QCoreApplication::applicationDirPath()+"/speech/u2netp.onnx")
              <<QString::number(asset.w)<<QString::number(asset.h);
     auto python=qEnvironmentVariable("LOGIXEL_PYTHON");
     if (!python.isEmpty()) args.prepend(qEnvironmentVariable("LOGIXEL_IMPORT_VISUAL"));
     generating=true; cancelled=false; diagnostics.clear();
-    message=animated?"Rendu des animations avec PowerPoint…":"Détourage local en cours…";
+    message=motion?"Extraction de la séquence animée…":animated?"Rendu des animations avec PowerPoint…":"Détourage local en cours…";
     encoder.start(python.isEmpty()?QCoreApplication::applicationDirPath()+"/media-reader/media-reader.exe":python,args);
     emit changed();
 }

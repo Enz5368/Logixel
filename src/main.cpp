@@ -61,13 +61,33 @@ int main(int argc,char **argv) {
                 app.exit(window && window->grabWindow().save(args[2]) ? 0 : 8);
             });
 #ifdef LOGIXEL_UI_TESTS
-        } else if (args.size()==4 && args[1]=="--test-4k") {
+        } else if (args.size()==4 && args[1]=="--test-pages") {
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
             auto url=QUrl::fromLocalFile(args[2]);
-            if (!editor->importSource(url) || !editor->insertSource(url,0,0)) return 33;
+            QEventLoop imported;
+            QObject::connect(editor,&Editor::prepared,&imported,[&](bool ok){imported.exit(ok?0:1);});
+            if (!editor->importSource(url) || (editor->preparing() && imported.exec())) return 39;
+            if (!editor->placePage(url,0,0,0)) return 40;
+            editor->trimClip(true,0,false,30);
+            if (!editor->placePage(url,1,180,0)) return 41;
+            editor->seek(0);
+            const auto first=editor->currentFrame();
+            editor->seek(165);
+            if (first.isNull() || first!=editor->currentFrame()) return 42;
+            editor->seek(195);
+            if (first==editor->currentFrame()) return 43;
+            QObject::connect(editor,&Editor::rendered,&app,[&app](bool ok){app.exit(ok?0:44);});
+            if (!editor->render(QUrl::fromLocalFile(args[3]),true,640,360)) return 45;
+        } else if (args.size()==4 && (args[1]=="--test-4k" || args[1]=="--test-hdr")) {
+            auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
+            auto url=QUrl::fromLocalFile(args[2]);
+            QEventLoop imported;
+            QObject::connect(editor,&Editor::prepared,&imported,[&](bool ok){imported.exit(ok?0:1);});
+            if (!editor->importSource(url) || (editor->preparing() && imported.exec()) || !editor->insertSource(url,0,0)) return 33;
+            bool pq=args[1]=="--test-hdr";
             editor->trimClip(true,0,false,30-editor->count());
             QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){if(!ok) qWarning()<<editor->property("status"); app.exit(ok?0:34);});
-            if (!editor->render(QUrl::fromLocalFile(args[3]),true,3840,2160,60,35)) return 35;
+            if (!editor->render(QUrl::fromLocalFile(args[3]),true,pq?640:3840,pq?360:2160,60,35,pq)) return 35;
         } else if (args.size()==3 && args[1]=="--test-speech") {
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
             auto url=QUrl::fromLocalFile(args[2]);
@@ -104,6 +124,15 @@ int main(int argc,char **argv) {
                 editor->trimClip(true,0,false,-10);
                 editor->undoEdit(false);
                 if (editor->audioTracks().size()!=1 || editor->visualTracks().first().toMap()["audio"].toBool()) {app.exit(25);return;}
+                QString vid=editor->visualTracks().first().toMap()["id"].toString();
+                QString aud=editor->audioTracks().first().toMap()["id"].toString();
+                editor->moveSelection({vid,aud},30);
+                if (editor->visualTracks().first().toMap()["offset"].toInt()!=390 ||
+                    editor->audioTracks().first().toMap()["offset"].toInt()!=390) {app.exit(36);return;}
+                editor->splitAudio(0,400);
+                if (editor->audioTracks().size()!=2 || editor->visualTracks().size()!=1) {app.exit(37);return;}
+                editor->undoEdit(false); editor->undoEdit(false);
+                if (editor->audioTracks().first().toMap()["id"].toString()!=aud) {app.exit(38);return;}
                 editor->transformClip(0,.35,.55,75,15,85,5);
                 editor->setCaption(-1,"Montage Logixel",30,60,false);
                 editor->fadeClip(true,0,15);
