@@ -7,8 +7,17 @@ find_path(MLT_INCLUDE framework/mlt.h PATH_SUFFIXES include/mlt-7 REQUIRED)
 find_library(MLT_LIB NAMES mlt-7 REQUIRED)
 qt_add_executable(Logixel WIN32 src/main.cpp src/Editor.cpp src/Editor.h src/Project.cpp)
 # windeployqt scans ui/ during packaging. Avoid traversing the bundled SDK tree.
-set_target_properties(Logixel PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
-qt_add_resources(Logixel interface PREFIX "/" FILES ui/Main.qml)
+qt_policy(SET QTP0004 NEW)
+qt_add_qml_module(Logixel
+    URI LogixelUi
+    VERSION 1.0
+    RESOURCE_PREFIX "/"
+    NO_RESOURCE_TARGET_PATH
+    NO_IMPORT_SCAN
+    NO_PLUGIN
+    NO_GENERATE_QMLTYPES
+    QML_FILES ui/Main.qml ui/Liquid.qml ui/Preferences.qml ui/Guard.qml
+)
 target_include_directories(Logixel PRIVATE "${MLT_INCLUDE}")
 target_compile_definitions(Logixel PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(Logixel PRIVATE Qt6::Quick Qt6::Qml "${MLT_LIB}" winmm)

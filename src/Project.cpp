@@ -19,7 +19,7 @@ QJsonObject Editor::snapshot() const {
         sources.append(item.toMap().value("url").toUrl().toLocalFile());
     for (const auto &l : layers)
         clips.append(QJsonObject{{"id",l.id},{"source",l.original},{"at",l.offset},{"in",l.in},{"length",l.length},
-                                 {"audio",l.audio},{"size",l.size},{"x",l.x},{"y",l.y},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane},{"fixedFrame",l.fixedFrame},{"fade",l.fade}});
+                                 {"gain",l.gain},{"audio",l.audio},{"size",l.size},{"x",l.x},{"y",l.y},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane},{"fixedFrame",l.fixedFrame},{"fade",l.fade}});
     for (const auto &s : sounds)
         audio.append(QJsonObject{{"id",s.id},{"source",s.path},{"at",s.offset},{"in",s.in},{"length",s.length},{"gain",s.gain},{"fade",s.fade}});
     return {{"version",1},{"sources",sources},{"visual",clips},{"audio",audio},
@@ -32,6 +32,7 @@ QUrl Editor::recoveryFolder() const {
 
 void Editor::checkpoint() {
     if (restoring || baseFrames) return;
+    ++revision;
     past.append(snapshot());
     if (past.size()>80) past.removeFirst();
     future.clear();
@@ -143,6 +144,7 @@ bool Editor::restore(const QJsonObject &state) {
                     if (l.fixedFrame>=0 && l.fixedFrame/150<pages.size()) l.thumb=pages.at(l.fixedFrame/150).toUrl();
                 }
                 l.id=c["id"].toString(l.id); l.lane=c["lane"].toInt(l.lane);
+                l.gain=std::clamp(c["gain"].toInt(100),0,200);
                 l.fade=std::clamp(c["fade"].toInt(),0,length/2);
             } else {
                 if (!assets[key].soundOnly && !addAudio(key)) return false;
@@ -164,8 +166,29 @@ void Editor::undoEdit(bool redo) {
     auto &from=redo?future:past;
     auto &to=redo?past:future;
     if (busy() || restoring || from.isEmpty()) return;
-    to.append(snapshot()); restoring=true;
-    bool ok=restore(from.takeLast()); restoring=false;
+    ++revision;
+    auto target=from.takeLast();
+    auto current=snapshot();
+    const bool libraryOnly=target.contains("removedMedia");
+    if (libraryOnly) {
+        const auto key=target.take("removedMedia").toString();
+        current["removedMedia"]=key;
+        if (target["sources"].toArray().contains(key)) {
+            if (removedMedia.contains(key)) library.append(removedMedia.take(key));
+        } else {
+            for (int i=0;i<library.size();++i)
+                if (library[i].toMap()["url"].toUrl().toLocalFile()==key)
+                    removedMedia.insert(key,library.takeAt(i));
+        }
+    }
+    to.append(current);
+    if (libraryOnly) {
+        autosave.start(900);
+        emit mediaChanged(); emit changed();
+        return;
+    }
+    restoring=true;
+    bool ok=restore(target); restoring=false;
     if (!ok) error("Impossible de restaurer cette modification.");
     autosave.start(900);
 }
@@ -175,7 +198,7 @@ void Editor::detachAudio(int i) {
     checkpoint(); stop();
     auto &l=layers[i];
     if (!addAudio(l.original)) return;
-    auto &s=sounds.last(); s.offset=l.offset; s.length=l.length; s.in=l.in; l.audio=false;
+    auto &s=sounds.last(); s.offset=l.offset; s.length=l.length; s.in=l.in; s.gain=l.gain; s.fade=l.fade; l.audio=false;
     updateDuration(); emit mediaChanged(); emit changed();
 }
 
@@ -211,10 +234,48 @@ void Editor::raiseLayer(int i,int direction) {
     std::stable_sort(layers.begin(),layers.end(),[](const auto &a,const auto &b){return a.lane<b.lane;});
     showFrame(false); emit mediaChanged(); emit changed();
 }
+QString Editor::insertSelection(const QVariantList &selection,int frame,int lane) {
+    if (busy() || restoring || baseFrames || frame<0 || selection.isEmpty()) return {};
+    qint64 limit=std::max(frame,frames);
+    for (const auto &value:selection) {
+        const auto item=value.toMap();
+        const auto url=item["url"].toUrl();
+        if (!assets.contains(url.toLocalFile()) || removedMedia.contains(url.toLocalFile()) || !available(url)) {
+            error("Un média est introuvable. Retrouvez le fichier dans la bibliothèque.");
+            return {};
+        }
+        limit+=item["frames"].toInt();
+        if (limit>INT_MAX) return {};
+    }
+    const auto previousFuture=future;
+    checkpoint();
+    restoring=true;
+    QString inserted;
+    for (const auto &value:selection) {
+        const auto item=value.toMap();
+        const auto url=item["url"].toUrl();
+        const bool ok=item.contains("page")?placePage(url,item["page"].toInt(),frame,lane):insertSource(url,frame,lane);
+        if (!ok) {
+            restore(past.takeLast());
+            restoring=false; future=previousFuture;
+            error("Dépôt interrompu. Vérifiez les fichiers sélectionnés.");
+            return {};
+        }
+        if (assets[url.toLocalFile()].soundOnly) inserted=sounds.last().id;
+        else {
+            for (const auto &clip:layers)
+                if (clip.offset==frame && clip.lane==lane) inserted=clip.id;
+        }
+        frame+=item["frames"].toInt();
+    }
+    restoring=false;
+    return inserted;
+}
 bool Editor::insertSource(const QUrl &url,int frame,int lane) {
     if (!placeSource(url,frame)) return false;
     if (assets[url.toLocalFile()].soundOnly) return true;
-    restoring=true; relocateVisual(layers.size()-1,frame,lane); restoring=false;
+    const bool previous=restoring; restoring=true;
+    relocateVisual(layers.size()-1,frame,lane); restoring=previous;
     return true;
 }
 bool Editor::placePage(const QUrl &url,int page,int frame,int lane) {
@@ -267,7 +328,7 @@ void Editor::copyClip(bool visual,int i) {
     clipboardVisual=visual; clipboardClip=clips[i].toObject();
 }
 void Editor::pasteClip(int frame) {
-    if (clipboardClip.isEmpty() || busy()) return;
+    if (clipboardClip.isEmpty() || removedMedia.contains(clipboardClip["source"].toString()) || busy()) return;
     auto c=clipboardClip; c["id"]=QUuid::createUuid().toString(); c["at"]=std::max(0,frame);
     auto doc=snapshot();
     const QString key=clipboardVisual?"visual":"audio";
@@ -279,6 +340,19 @@ void Editor::pasteClip(int frame) {
     list.append(c);doc[key]=list;
     checkpoint();restoring=true;const bool ok=restore(doc);restoring=false;
     if (!ok) error("Collage impossible.");
+}
+void Editor::previewTransform(int i,double x,double y,int size,int rotation,int crop) {
+    if (busy() || i<0 || i>=layers.size()) return;
+    if (playing()) {stop();emit changed();}
+    // The preview uses the same compositor, without committing intermediate states.
+    auto &layer=layers[i];
+    const auto saved=layer;
+    layer.x=std::clamp(x,0.,1.); layer.y=std::clamp(y,0.,1.);
+    layer.size=std::clamp(size,10,100);
+    layer.rotation=std::clamp(rotation,-180,180);
+    layer.crop=std::clamp(crop,0,90);
+    showFrame(false);
+    layer=saved;
 }
 void Editor::transformClip(int i,double x,double y,int size,int rotation,int opacity,int crop) {
     if (busy() || i<0 || i>=layers.size()) return;
@@ -349,4 +423,133 @@ bool Editor::importSrt(const QUrl &url) {
     }
     if (items.isEmpty() || !ensureCanvas()) {error("Aucun sous-titre lisible."); return false;}
     checkpoint(); captions.append(items); updateDuration(); showFrame(false); emit mediaChanged(); emit changed(); return true;
+}
+
+int Editor::uses(const QUrl &url) const {
+    return references.value(url.toLocalFile());
+}
+
+bool Editor::removeAsset(const QUrl &url) {
+    if (busy() || restoring || baseFrames || uses(url) || recording()) return false;
+    for (int i=0;i<library.size();++i) {
+        if (library[i].toMap()["url"].toUrl()!=url) continue;
+        checkpoint();
+        past.last()["removedMedia"]=url.toLocalFile();
+        removedMedia.insert(url.toLocalFile(),library.takeAt(i));
+        emit mediaChanged(); emit changed();
+        return true;
+    }
+    return false;
+}
+
+bool Editor::trashProject(const QUrl &url) {
+    const auto path=url.toLocalFile();
+    QFile project(path);
+    if (busy() || !url.isLocalFile() || !path.endsWith(".logixel",Qt::CaseInsensitive)
+        || QFileInfo(path).isSymLink() || !project.open(QIODevice::ReadOnly)) return false;
+    const auto doc=QJsonDocument::fromJson(project.readAll()).object();
+    project.close();
+    if (!doc["sources"].isArray() || !doc["visual"].isArray() || doc["version"].toInt()!=1) return false;
+    return QFile::moveToTrash(path);
+}
+
+bool Editor::eraseClips(const QStringList &ids,bool ripple) {
+    if (busy() || restoring || ids.isEmpty() || baseFrames) return false;
+    int found=0;
+    for (const auto &l:layers) if (ids.contains(l.id)) ++found;
+    for (const auto &s:sounds) if (ids.contains(s.id)) ++found;
+    if (found!=ids.size()) return false;
+    checkpoint(); stop();
+    for (int i=layers.size()-1;i>=0;--i) {
+        if (!ids.contains(layers[i].id)) continue;
+        const auto clip=layers.takeAt(i);
+        if (ripple) for (auto &other:layers)
+            if (other.lane==clip.lane && other.offset>=clip.offset+clip.length)
+                other.offset-=clip.length;
+        mlt_producer_close(clip.reader); mlt_profile_close(clip.profile);
+    }
+    for (int i=sounds.size()-1;i>=0;--i)
+        if (ids.contains(sounds[i].id)) mlt_producer_close(sounds.takeAt(i).reader);
+    updateDuration();
+    if (frames) showFrame(false);
+    else {picture={}; update();}
+    emit mediaChanged(); emit changed();
+    return true;
+}
+
+void Editor::audioSettings(bool visual,int index,int gain,int fade) {
+    if (busy() || index<0 || index>=(visual?layers.size():sounds.size())) return;
+    checkpoint();
+    auto apply=[&](auto &clip){
+        clip.gain=std::clamp(gain,0,200);
+        clip.fade=std::clamp(fade,0,clip.length/2);
+    };
+    if (visual) apply(layers[index]); else apply(sounds[index]);
+    showFrame(false); emit mediaChanged(); emit changed();
+}
+
+bool Editor::available(const QUrl &url) const {
+    return QFileInfo(url.toLocalFile()).isFile();
+}
+
+bool Editor::relink(const QUrl &url,const QUrl &replacement) {
+    if (busy() || restoring || available(url) || !available(replacement)) return false;
+    const auto old=url.toLocalFile(), next=replacement.toLocalFile();
+    if (!assets.contains(old) || assets.contains(next)) return false;
+    const auto before=snapshot();
+    QEventLoop loop;
+    auto done=connect(this,&Editor::prepared,&loop,[&](bool ok){loop.exit(ok?0:1);});
+    bool ok=importSource(replacement);
+    if (ok && preparing()) ok=loop.exec()==0;
+    disconnect(done);
+    if (!ok) return false;
+    const auto previous=assets.value(old), replacementAsset=assets.value(next);
+    auto discard=[&]{
+        assets.remove(next);
+        library.removeIf([&](const QVariant &entry){return entry.toMap()["url"].toUrl()==replacement;});
+        emit mediaChanged();
+    };
+    if (previous.soundOnly!=replacementAsset.soundOnly || previous.document!=replacementAsset.document ||
+        (previous.audio && !replacementAsset.audio)) {
+        discard();
+        error("Type ou piste audio incompatible.");
+        return false;
+    }
+    const int length=library.last().toMap()["frames"].toInt();
+    auto doc=before;
+    for (QString field:{"visual","audio"}) {
+        QJsonArray mapped;
+        for (auto value:doc[field].toArray()) {
+            auto clip=value.toObject();
+            if (clip["source"].toString()==old) {
+                const int required=previous.document?clip["fixedFrame"].toInt(-1)+1:
+                    clip["in"].toInt()+clip["length"].toInt();
+                if (required>length) {
+                    discard(); error("La nouvelle source est trop courte."); return false;
+                }
+                clip["source"]=next;
+            }
+            mapped.append(clip);
+        }
+        doc[field]=mapped;
+    }
+    // Open every reader before replacing the live montage. A missing original may
+    // still be playable through an existing handle and cannot be reopened on error.
+    Editor staged;
+    staged.restoring=true;
+    staged.assets=assets;
+    staged.library=library;
+    if (!staged.restore(doc)) {discard();return false;}
+    stop();
+    layers.swap(staged.layers);
+    sounds.swap(staged.sounds);
+    std::swap(soundProfile,staged.soundProfile);
+    library.removeIf([&](const QVariant &entry){return entry.toMap()["url"].toUrl()==url;});
+    assets.remove(old);
+    if (replacementAsset.audio) prepareWave(next);
+    clipboardClip={}; past.clear(); future.clear(); ++revision;
+    if (frames) showFrame(false);
+    autosave.start(900);
+    emit mediaChanged(); emit changed();
+    return true;
 }

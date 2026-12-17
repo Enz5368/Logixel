@@ -36,6 +36,7 @@ def pages(source, scratch):
         source = scratch / (source.stem + ".pdf")
     if source.suffix.lower() == ".pdf":
         with pdfium.PdfDocument(source) as document:
+            print(f"pages={len(document)}", flush=True)
             for page in document:
                 try:
                     bitmap = page.render(scale=1920 / max(page.get_size()))
@@ -103,16 +104,30 @@ def convert(source, output, ffmpeg):
             print('motion=1', flush=True)
         images = pages(source, Path(work))
         first = next(images)
+        if source.suffix.lower() not in {".pdf", ".ppt", ".pptx", ".pps", ".ppsx", ".odp"}:
+            print("pages=1", flush=True)
+
+        def thumbnail(image, index):
+            tile = image.copy()
+            tile.thumbnail((180, 100), Image.Resampling.LANCZOS)
+            tile.save(f"{output}.{index}.jpg")
+            if index == 0:
+                tile.convert("L").save(f"{output}.gray.jpg")
+                print("thumbnail=ready", flush=True)
+
+        thumbnail(first, 0)
         first.thumbnail((1920, 1920), Image.Resampling.LANCZOS)
         size = tuple(max(2, n - n % 2) for n in first.size)
         print(f"size={size[0]}x{size[1]}", flush=True)
-        command = [ffmpeg, "-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+        command = [ffmpeg, "-v", "error", "-progress", "pipe:1", "-f", "rawvideo", "-pixel_format", "rgb24",
                    "-video_size", f"{size[0]}x{size[1]}", "-framerate", "1/5", "-i", "-",
                    "-vf", "fps=30", "-c:v", "libopenh264", "-b:v", "8M", "-pix_fmt", "yuv420p", output]
         from itertools import chain
         with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
             try:
-                for image in chain([first], images):
+                for index, image in enumerate(chain([first], images)):
+                    if index:
+                        thumbnail(image, index)
                     canvas = ImageOps.pad(image, size, method=Image.Resampling.LANCZOS, color="white")
                     encoder.stdin.write(canvas.tobytes())
             finally:

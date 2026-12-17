@@ -1,6 +1,7 @@
 #pragma once
 #include <QQuickPaintedItem>
 #include <QImage>
+#include <QCache>
 #include <QProcess>
 #include <QTimer>
 #include <QSet>
@@ -15,6 +16,13 @@
 
 class Editor : public QQuickPaintedItem {
     Q_OBJECT
+    Q_PROPERTY(QUrl importImage MEMBER importImage NOTIFY changed)
+    Q_PROPERTY(QUrl importGray MEMBER importGray NOTIFY changed)
+    Q_PROPERTY(double progress MEMBER progress NOTIFY changed)
+    Q_PROPERTY(double level MEMBER level NOTIFY changed)
+    Q_PROPERTY(QString speed MEMBER speed NOTIFY changed)
+    Q_PROPERTY(int revision MEMBER revision NOTIFY changed)
+    Q_PROPERTY(bool analyzing READ analyzing NOTIFY changed)
     Q_PROPERTY(int count READ count NOTIFY changed)
     Q_PROPERTY(int baseFrames MEMBER baseFrames NOTIFY mediaChanged)
     Q_PROPERTY(int cursor MEMBER pos NOTIFY changed)
@@ -32,7 +40,7 @@ class Editor : public QQuickPaintedItem {
     Q_PROPERTY(bool audioOnly MEMBER audioOnly NOTIFY mediaChanged)
     Q_PROPERTY(QVariantList audioTracks READ audioTracks NOTIFY mediaChanged)
     Q_PROPERTY(QVariantList visualTracks READ visualTracks NOTIFY mediaChanged)
-    Q_PROPERTY(QVariantList library MEMBER library NOTIFY mediaChanged)
+    Q_PROPERTY(QVariantList library MEMBER library NOTIFY libraryChanged)
     Q_PROPERTY(QVariantList captions MEMBER captions NOTIFY mediaChanged)
     Q_PROPERTY(QUrl thumbnail MEMBER thumbnail NOTIFY mediaChanged)
     Q_PROPERTY(QUrl linkedWave READ linkedWave NOTIFY mediaChanged)
@@ -43,7 +51,18 @@ public:
     int count() const { return frames; }
     QImage currentFrame() const { return picture; }
     bool playing() const { return timer.isActive(); }
-    bool busy() const { return !temporary.isEmpty() || speech.state()!=QProcess::NotRunning; }
+    bool analyzing() const {return !analysisPath.isEmpty();}
+    Q_INVOKABLE void queueSource(const QUrl &url);
+    Q_INVOKABLE void hoverPreview(const QUrl &url,int frame);
+    Q_INVOKABLE bool eraseClips(const QStringList &ids,bool ripple);
+    Q_INVOKABLE bool removeAsset(const QUrl &url);
+    Q_INVOKABLE bool trashProject(const QUrl &url);
+    Q_INVOKABLE bool available(const QUrl &url) const;
+    Q_INVOKABLE bool relink(const QUrl &url,const QUrl &replacement);
+    Q_INVOKABLE int uses(const QUrl &url) const;
+    Q_INVOKABLE void openLocal(const QUrl &url,bool folder);
+    Q_INVOKABLE void audioSettings(bool visual,int index,int gain,int fade);
+    bool busy() const { return analyzing() || !temporary.isEmpty() || speech.state()!=QProcess::NotRunning; }
     bool preparing() const { return !pendingSource.isEmpty(); }
     bool recording() const {return recorder.state()!=QProcess::NotRunning;}
     Q_INVOKABLE QVariantMap captureDevices() const;
@@ -66,6 +85,7 @@ public:
     Q_INVOKABLE bool open(const QUrl &url);
     Q_INVOKABLE bool importSource(const QUrl &url);
     Q_INVOKABLE bool placeSource(const QUrl &url,int frame);
+    Q_INVOKABLE QString insertSelection(const QVariantList &selection,int frame,int lane);
     Q_INVOKABLE bool insertSource(const QUrl &url,int frame,int lane);
     Q_INVOKABLE bool placePage(const QUrl &url,int page,int frame,int lane=0);
     Q_INVOKABLE bool previewAsset(const QUrl &url,Editor *monitor);
@@ -94,11 +114,14 @@ public:
     Q_INVOKABLE void mark(bool entry);
     Q_INVOKABLE bool render(const QUrl &destination,bool full=false,int width=0,int height=0,int fps=30,int mbps=8,bool hdrOutput=false);
     Q_INVOKABLE void adjustTrack(bool visual,int index,int percentage);
+    Q_INVOKABLE void previewTransform(int index,double x,double y,int size,int rotation,int crop);
     Q_INVOKABLE void transformClip(int index,double x,double y,int size,int rotation,int opacity,int crop);
     Q_INVOKABLE void cancel();
 signals:
+    void previewReady(QUrl url,int frame,QUrl image);
     void missingSource(const QString &path);
     void replacementChosen(const QUrl &path);
+    void libraryChanged();
     void mediaChanged();
     void segmentsChanged();
     void changed();
@@ -115,7 +138,10 @@ private:
     bool addAudio(const QString &path);
     void prepareWave(const QString &path);
     QHash<QString,QUrl> waves;
-    QSet<QString> pendingWaves, silentSources;
+    QSet<QString> pendingWaves, silentSources, failedWaves;
+    QStringList queuedWaves;
+    int runningWaves=0;
+    void startWave();
     struct Sound { QString path; mlt_producer reader; int length; int offset=0; int gain=100; int in=0; int fade=0; QString id=QUuid::createUuid().toString(); };
     struct Layer {
         QString path, name;
@@ -131,11 +157,13 @@ private:
         int rotation=0,opacity=100,crop=0;
         int lane=0;
         int fixedFrame=-1;
-        int fade=0;
+        int fade=0,gain=100;
         QString id=QUuid::createUuid().toString();
     };
     QList<Layer> layers;
-    QVariantList library;
+    QVariantList library,publishedLibrary;
+    QHash<QString,int> references;
+    QHash<QString,QVariant> removedMedia;
     QVariantList captions;
     QHash<QString,QImage> captionImages;
     QString captionFile(const QVariantMap &caption);
@@ -178,6 +206,15 @@ private:
     bool cancelled=false, hdr=false;
     QByteArray diagnostics;
     QTimer timer;
+    QUrl importImage,importGray;
+    double progress=-1,level=0;
+    int revision=0;
+    QString speed,analysisPath;
+    QProcess analysis,hover;
+    QByteArray inspected;
+    QString thumbnailPath;
+    bool thumbnailStage=false;
+    bool readStreams(const QString &path,const QByteArray &json);
     QProcess encoder;
     QProcess speech;
     QString speechWav;
@@ -185,6 +222,7 @@ private:
     QProcess recorder;
     QString captureTarget,captureTemp;
     int voicePosition=-1;
+    QCache<QString,QImage> pausedFrames{12*1024};
     QImage picture;
     HWAVEOUT device{};
     std::list<Packet> packets;

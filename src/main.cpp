@@ -1,11 +1,17 @@
 #include "Editor.h"
 #include <QGuiApplication>
+#include <QSettings>
+#include <QQmlContext>
+#include <QPalette>
+#include <QKeyEvent>
 #include <QQmlApplicationEngine>
 #include <QDir>
 #include <QEventLoop>
 #include <QQuickWindow>
 #ifdef LOGIXEL_UI_TESTS
 #include <QtTest/qtestmouse.h>
+#include <QtTest/qtestkeyboard.h>
+#include <QtTest/qtestcase.h>
 
 static void clickItem(QQuickWindow *window, QQuickItem *item, double fraction, bool doubleClick) {
     const auto point = item->mapToScene({item->width() * fraction, item->height() / 2}).toPoint();
@@ -23,9 +29,28 @@ static bool openTestClip(Editor *editor, const QString &path) {
 
 int main(int argc,char **argv) {
     qputenv("QT_QUICK_CONTROLS_STYLE","Basic");
-    if (qEnvironmentVariableIsEmpty("QT_QUICK_BACKEND")) qputenv("QT_QUICK_BACKEND","software");
+
+    QCoreApplication::setApplicationName("Logixel");
+#ifdef LOGIXEL_UI_TESTS
+    QTemporaryDir testSettings;
+    if (argc>1 && QByteArray(argv[1]).startsWith("--test-") && testSettings.isValid())
+        QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,testSettings.path());
+#endif
+    QSettings preferences(QSettings::IniFormat,QSettings::UserScope,"Logixel","Interactions");
+    if (preferences.value("software",false).toBool() && qEnvironmentVariableIsEmpty("QT_QUICK_BACKEND"))
+        qputenv("QT_QUICK_BACKEND","software");
     QGuiApplication app(argc,argv);
-    app.setApplicationName("Logixel");
+    QPalette theme;
+    theme.setColor(QPalette::Window,QColor("#19191b"));
+    theme.setColor(QPalette::Base,QColor("#101011"));
+    theme.setColor(QPalette::Button,QColor("#28282b"));
+    theme.setColor(QPalette::Highlight,QColor("#d8c9ac"));
+    theme.setColor(QPalette::HighlightedText,QColor("#101011"));
+    for (auto role:{QPalette::WindowText,QPalette::Text,QPalette::ButtonText}) {
+        theme.setColor(role,QColor("#f2f0eb"));
+        theme.setColor(QPalette::Disabled,role,QColor("#a3a3a8"));
+    }
+    app.setPalette(theme);
     // Load the bundled plugins even when the parent directory contains non-ASCII characters.
     if (!QDir::setCurrent(app.applicationDirPath())) return 2;
     // MLT uses UCRT, while the Qt 6.8 MinGW kit uses MSVCRT. Set the plugin
@@ -34,14 +59,24 @@ int main(int argc,char **argv) {
     const auto plugins = qgetenv("LOGIXEL_MLT_PLUGINS").isEmpty() ? QByteArray("plugins/mlt") : qgetenv("LOGIXEL_MLT_PLUGINS");
     qputenv("MLT_DATA",dataPath);
     using PutEnv=int (__cdecl *)(const char *,const char *);
-    if (auto setUcrt=reinterpret_cast<PutEnv>(GetProcAddress(GetModuleHandleW(L"ucrtbase.dll"),"_putenv_s")))
+    // Limit per-source decoder queues when several layers are visible.
+    const auto threads=qEnvironmentVariableIsEmpty("MLT_AVFORMAT_THREADS")?QByteArray("3"):qgetenv("MLT_AVFORMAT_THREADS");
+    qputenv("MLT_AVFORMAT_THREADS",threads);
+    if (auto setUcrt=reinterpret_cast<PutEnv>(GetProcAddress(GetModuleHandleW(L"ucrtbase.dll"),"_putenv_s"))) {
         setUcrt("MLT_DATA",dataPath.constData());
+        setUcrt("MLT_AVFORMAT_THREADS",threads.constData());
+    }
     if (!mlt_factory_init(plugins.constData())) return 2;
     mlt_environment_set("MLT_DATA",dataPath.constData());
     qmlRegisterType<Editor>("Logixel",1,0,"Preview");
     int result=1;
     {
         QQmlApplicationEngine engine;
+        QDir().mkpath(QFileInfo(preferences.fileName()).absolutePath());
+        engine.rootContext()->setContextProperty("preferencesPath",QUrl::fromLocalFile(preferences.fileName()));
+        BOOL animations=TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0);
+        engine.rootContext()->setContextProperty("systemMotion",bool(animations));
         engine.load(QUrl("qrc:/ui/Main.qml"));
         if (engine.rootObjects().isEmpty()) return 3;
         const auto args=app.arguments();
@@ -64,6 +99,177 @@ int main(int argc,char **argv) {
                 app.exit(window && window->grabWindow().save(args[2]) ? 0 : 8);
             });
 #ifdef LOGIXEL_UI_TESTS
+        } else if (args.size()==3 && args[1]=="--test-relink") {
+            QTemporaryDir directory;
+            const QString copy=directory.filePath("original.mp4");
+            const QString moved=directory.filePath("moved.mp4");
+            if (!directory.isValid() || !QFile::copy(args[2],copy)) return 125;
+            Editor session;
+            auto *editor=&session;
+            auto url=QUrl::fromLocalFile(copy);
+            if (!editor->importSource(url) || !QFile::rename(copy,moved)) return 126;
+            const auto newUrl=QUrl::fromLocalFile(moved);
+            if (!editor->relink(url,newUrl) || !editor->insertSource(newUrl,0,0)) return 127;
+            if (editor->uses(url)!=0 || editor->uses(newUrl)!=1) return 128;
+            const auto doc=QUrl::fromLocalFile(directory.filePath("relocated.logixel"));
+            if (!editor->saveProject(doc)) return 129;
+            Editor loaded;
+            if (!loaded.loadProject(doc.toLocalFile()) || loaded.uses(newUrl)!=1) return 130;
+            return 0;
+        } else if (args.size()==4 && args[1]=="--test-motion") {
+            auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor=window->findChild<Editor*>("editor");
+            auto *prefs=window->findChild<QObject*>("interactionSettings");
+            if (!prefs) return 105;
+            window->resize(900,650);
+            QVariantList urls{QUrl::fromLocalFile(args[2])};
+            if (!QMetaObject::invokeMethod(window,"importFiles",Q_ARG(QVariant,QVariant(urls)))) return 106;
+            if (!QTest::qWaitFor([&]{return editor->property("progress").toDouble()>0 && editor->busy();},15000)) return 107;
+            QTest::qWait(70);
+            if (!window->grabWindow().save(args[3]+".png")) return 108;
+            if (!QTest::qWaitFor([&]{return !editor->busy();},30000)) return 109;
+            if (!editor->insertSource(urls[0].toUrl(),0,0)) return 110;
+            prefs->setProperty("motion",1);
+            QTest::qWait(100);
+            if (window->property("waves").toBool()) return 111;
+            prefs->setProperty("motion",2);
+            if (window->property("motionTime").toInt()!=0) return 112;
+            auto *panel=window->findChild<QObject*>("appearance");
+            if (!panel || !QMetaObject::invokeMethod(panel,"open")) return 113;
+            QTest::qWait(700);
+            if (!window->grabWindow().save(args[3]+".prefs.png")) return 114;
+            QSettings saved(preferences.fileName(),QSettings::IniFormat);
+            if (saved.value("motion").toInt()!=2) return 115;
+            QMetaObject::invokeMethod(panel,"close");
+            prefs->setProperty("motion",0);
+            auto *exportPanel=window->findChild<QObject*>("renderDialog");
+            if (!exportPanel || !QMetaObject::invokeMethod(exportPanel,"begin",Q_ARG(QVariant,QVariant(QUrl::fromLocalFile(args[3]))))) return 116;
+            QTest::qWait(700);
+            if (!window->grabWindow().save(args[3]+".export.png")) return 117;
+            if (!QTest::qWaitFor([&]{return !editor->busy();},45000) || !exportPanel->property("success").toBool()) return 118;
+            return 0;
+        } else if (args.size()==4 && args[1]=="--test-cancel") {
+            auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor=window->findChild<Editor*>("editor");
+            const auto url=QUrl::fromLocalFile(args[2]);
+            const auto dest=QUrl::fromLocalFile(args[3]);
+            if (QFileInfo::exists(args[3])) return 93;
+            editor->queueSource(url);
+            editor->cancel();
+            if (!QTest::qWaitFor([&]{return !editor->busy();},5000) ||
+                !editor->property("library").toList().isEmpty()) return 94;
+            QVariantList urls{QUrl::fromLocalFile(args[2]+".missing"),url};
+            if (!QMetaObject::invokeMethod(window,"importFiles",Q_ARG(QVariant,QVariant(urls)))) return 95;
+            if (!QTest::qWaitFor([&]{return !editor->busy() && editor->property("library").toList().size()==1;},10000)) return 96;
+            if (!editor->insertSource(url,0,0) || !editor->render(dest,true,3840,2160,60,35)) return 97;
+            if (!QTest::qWaitFor([&]{return editor->property("progress").toDouble()>0 || !editor->busy();},15000)) return 98;
+            if (!editor->busy()) return 99;
+            editor->cancel();
+            if (!QTest::qWaitFor([&]{return !editor->busy();},5000) || QFileInfo::exists(args[3])) return 100;
+            if (!editor->render(dest,true,1920,1080)) return 101;
+            if (!QTest::qWaitFor([&]{return !editor->busy();},30000) || !QFileInfo::exists(args[3])) return 102;
+            if (editor->render(dest,true)) return 103;
+            return 0;
+        } else if (args.size()>=4 && args[1]=="--test-interactions") {
+            auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor=window->findChild<Editor*>("editor");
+            QVariantList urls;
+            for (const auto &path:args.mid(3)) urls<<QUrl::fromLocalFile(path);
+            window->requestActivate();
+            QTest::qWait(250);
+            if (!QMetaObject::invokeMethod(window,"importFiles",Q_ARG(QVariant,QVariant(urls)))) return 80;
+            if (!QTest::qWaitFor([&]{return !editor->busy() && editor->property("library").toList().size()==urls.size();},20000)) return 81;
+            if (editor->count() || !editor->insertSource(urls.first().toUrl(),60,0)) return 82;
+            QTest::qWait(300);
+            auto *rows=window->findChild<QQuickItem*>("visualRows");
+            if (!rows) return 83;
+            clickItem(window,rows,0.11,false);
+            QTest::qWait(100);
+            if (!window->findChild<QQuickItem*>("deleteSelection")->isVisible()) return 84;
+            auto *guard=window->findChild<QObject*>("deletionGuard");
+            QTest::keyPress(window,Qt::Key_Delete);
+            QTest::qWait(150);
+            if (!guard->property("holding").toBool()) return 85;
+            QTest::keyRelease(window,Qt::Key_Delete);
+            QTest::qWait(650);
+            if (editor->count()==0 || guard->property("visible").toBool()) return 86;
+            auto *remove=window->findChild<QQuickItem*>("deleteSelection");
+            clickItem(window,remove,0.5,false);
+            QTest::qWait(100);
+            auto *button=window->findChild<QQuickItem*>("confirmHold");
+            if (!button || !button->isVisible()) return 90;
+            const auto center=button->mapToScene({button->width()/2,button->height()/2}).toPoint();
+            QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,center);
+            QTest::qWait(100);
+            if (!guard->property("holding").toBool()) return 91;
+            QTest::mouseMove(window,center+QPoint(0,100));
+            QTest::qWait(650);
+            QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,center+QPoint(0,100));
+            if (!editor->count() || guard->property("holding").toBool()) return 92;
+            QTest::keyClick(window,Qt::Key_Escape);
+            QTest::qWait(100);
+            clickItem(window,rows,0.11,false);
+            QTest::keyPress(window,Qt::Key_Delete);
+            QTest::qWait(120);
+            QQuickWindow other;
+            other.resize(100,100);
+            other.show();
+            other.requestActivate();
+            QTest::qWait(680);
+            QTest::keyRelease(window,Qt::Key_Delete);
+            if (guard->property("visible").toBool() || !editor->count()) return 104;
+            other.close();
+            window->requestActivate();
+            QTest::qWait(150);
+            clickItem(window,rows,0.11,false);
+            QTest::keyPress(window,Qt::Key_Delete);
+            QTest::qWait(200);
+            if (!window->grabWindow().save(args[2])) return 87;
+            QTest::qWait(550);
+            QTest::keyRelease(window,Qt::Key_Delete);
+            if (editor->count()!=0) return 88;
+            editor->undoEdit(false);
+            if (!editor->count()) return 89;
+            if (editor->removeAsset(urls.first().toUrl())) return 119;
+            const auto first=editor->visualTracks().first().toMap();
+            if (!editor->insertSource(urls.first().toUrl(),60,1)) return 120;
+            const auto second=editor->visualTracks().last().toMap();
+            editor->audioSettings(true,1,65,10);
+            if (!editor->eraseClips({first["id"].toString(),second["id"].toString()},false) || editor->count()) return 121;
+            editor->undoEdit(false);
+            if (editor->visualTracks().size()!=2 || editor->visualTracks().last().toMap()["gain"].toInt()!=65) return 122;
+            editor->undoEdit(true);
+            if (editor->count() || !editor->removeAsset(urls.first().toUrl())) return 123;
+            editor->undoEdit(false);
+            const auto imported=editor->property("library").toList();
+            if (imported.size()!=urls.size()) return 124;
+            if (editor->insertSelection({imported.last(),imported.last()},300,0).isEmpty()) return 131;
+            const auto clips=editor->visualTracks();
+            if (clips.size()!=2 || clips[1].toMap()["offset"].toInt()!=300+clips[0].toMap()["frames"].toInt()) return 132;
+            editor->undoEdit(false);
+            if (editor->count()) return 133;
+            editor->undoEdit(true);
+            if (editor->visualTracks().size()!=2) return 134;
+            QMetaObject::invokeMethod(window,"changeZoom",Q_ARG(QVariant,QVariant(2)),Q_ARG(QVariant,QVariant(0.5)));
+            QTest::qWait(250);
+            window->setProperty("viewStart",250);
+            QTest::qWait(100);
+            const int span=window->property("span").toInt();
+            const auto point=rows->mapToScene({rows->width()*80/span,16}).toPoint();
+            const QPoint to=point+QPoint(qRound(rows->width()*30/span),0);
+            QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,point);
+            QTest::mouseMove(window,to);
+            QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,to);
+            QTest::qWait(150);
+            bool relocated=false;
+            for (const auto &clip:editor->visualTracks())
+                if (clip.toMap()["id"]==clips.first().toMap()["id"] && std::abs(clip.toMap()["offset"].toInt()-330)<=1) relocated=true;
+            if (!relocated) return 135;
+            QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,to);
+            QTest::qWait(160);
+            QTest::keyClick(window,Qt::Key_Escape);
+            QTest::qWait(150);
+            return 0;
         } else if (args.size()==4 && args[1]=="--test-linked-audio") {
             auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
             auto *editor=window->findChild<Editor*>("editor");

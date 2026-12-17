@@ -23,6 +23,10 @@ New-Item -ItemType Directory -Force "$out/media-reader" | Out-Null
 Copy-Item build/helpers/media-reader/* "$out/media-reader" -Recurse -Force
 & "$qt/bin/windeployqt.exe" --release --no-translations --no-compiler-runtime --qmldir ui --plugindir "$out/plugins" "$out/Logixel.exe"
 if($LASTEXITCODE){throw 'Déploiement Qt'}
+if (!(Test-Path "$out/qml/QtCore/qtqmlcoreplugin.dll")) {
+    New-Item -ItemType Directory -Force "$out/qml/QtCore" | Out-Null
+    Copy-Item "$qt/qml/QtCore/*" "$out/qml/QtCore" -Recurse -Force
+}
 foreach($name in 'libgcc_s_seh-1.dll','libstdc++-6.dll'){Copy-Item "$cc/$name" $out -Force}
 # The MLT modules require pthread_cond_timedwait64 and nanosleep64.
 Copy-Item "$mltCompiler/libwinpthread-1.dll" $out -Force

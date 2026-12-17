@@ -1,4 +1,5 @@
 #include "Editor.h"
+#include <QDesktopServices>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -36,6 +37,15 @@ static QImage readLayer(mlt_producer reader,mlt_profile profile,int frameNumber)
     return result;
 }
 Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
+    connect(this,&Editor::mediaChanged,this,[this]{
+        references.clear();
+        for (const auto &clip:layers) ++references[clip.original];
+        for (const auto &clip:sounds) ++references[clip.path];
+        if (library!=publishedLibrary) {
+            publishedLibrary=library;
+            emit libraryChanged();
+        }
+    });
     connect(&speech,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
         const auto srt=speechWav+".srt";
         QFile::remove(speechWav); speechWav.clear();
@@ -64,9 +74,56 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
     connect(&recorder,&QProcess::errorOccurred,this,[this](QProcess::ProcessError e){
         if (e==QProcess::FailedToStart) error("Impossible de lancer l’enregistreur.");
     });
+    connect(&analysis,&QProcess::finished,this,[this](int code,QProcess::ExitStatus state){
+        const auto path=analysisPath;
+        const bool succeeded=!code && state==QProcess::NormalExit;
+        if (!cancelled && !thumbnailStage && succeeded) {
+            inspected=analysis.readAllStandardOutput();
+            const auto streams=QJsonDocument::fromJson(inspected).object()["streams"].toArray();
+            for (const auto stream:streams) {
+                const auto info=stream.toObject();
+                if (info["codec_type"].toString()!="video" || info["disposition"].toObject()["attached_pic"].toInt()) continue;
+                thumbnailStage=true;
+                message="Création de la miniature…";
+                thumbnailPath=proxyDir.filePath(QUuid::createUuid().toString()+".jpg");
+                analysis.start(tool("ffmpeg"),{"-nostdin","-v","error","-threads","2","-i",path,
+                    "-map","0:V:0","-frames:v","1","-vf","scale=180:100:force_original_aspect_ratio=decrease",
+                    "-update","1",thumbnailPath});
+                emit changed();
+                return;
+            }
+        }
+        analysisPath.clear();
+        bool ok=false;
+        if (cancelled) message="Import annulé.";
+        else if (!succeeded && !thumbnailStage) message="Média illisible · "+QFileInfo(path).fileName();
+        else {
+            if (thumbnailStage && succeeded) {
+                auto image=QImage(thumbnailPath);
+                if (!image.isNull()) {
+                    importImage=QUrl::fromLocalFile(thumbnailPath);
+                    if (image.convertToFormat(QImage::Format_Grayscale8).save(thumbnailPath+".gray.jpg"))
+                        importGray=QUrl::fromLocalFile(thumbnailPath+".gray.jpg");
+                }
+            }
+            ok=readStreams(path,inspected);
+        }
+        inspected.clear();
+        if (!preparing()) {
+            cataloguing=false;
+            emit changed(); emit prepared(ok);
+        }
+    });
+    connect(&analysis,&QProcess::errorOccurred,this,[this](QProcess::ProcessError e){
+        if (e!=QProcess::FailedToStart) return;
+        analysisPath.clear(); cataloguing=false;
+        error("FFprobe indisponible."); emit prepared(false);
+    });
     autosave.setSingleShot(true);
     connect(&autosave,&QTimer::timeout,this,[this]{
-        if (!recoveryFile.isEmpty() && !restoring && !busy()) saveProject(QUrl::fromLocalFile(recoveryFile));
+        if (recoveryFile.isEmpty() || restoring) return;
+        if (busy()) autosave.start(900);
+        else saveProject(QUrl::fromLocalFile(recoveryFile));
     });
     timer.setInterval(33);
     timer.setTimerType(Qt::PreciseTimer);
@@ -82,6 +139,11 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
     connect(&encoder,&QProcess::readyReadStandardOutput,this,[this] {
         while (encoder.canReadLine()) {
             const auto line=encoder.readLine().trimmed();
+            if (pendingDocument && line=="thumbnail=ready") {
+                importImage=QUrl::fromLocalFile(temporary+".0.jpg");
+                importGray=QUrl::fromLocalFile(temporary+".gray.jpg");
+                emit changed();
+            }
             if (pendingDocument && line=="motion=1") pendingMotion=true;
             if (pendingDocument && line.startsWith("size=")) {
                 const auto dimensions=line.mid(5).split('x');
@@ -90,11 +152,16 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
                     pendingHeight=dimensions[1].toInt();
                 }
             }
-            if (line.startsWith("frame=") && busy()) {
+            if (line.startsWith("speed=")) speed=QString::fromLatin1(line.mid(6)).trimmed();
+            if (line.startsWith("pages=")) pendingFrames=line.mid(6).toInt()*150;
+            if (line.startsWith("out_time_us=") && busy()) {
                 const int length=preparing()?pendingFrames:renderFrames;
-                if (length<=0) continue;
-                const int percent=std::clamp(int(100.0*line.mid(6).toInt()/length),0,99);
-                message=QString(preparing()?"Aperçu HDR vers SDR · %1 %":"Export en cours · %1 %").arg(percent);
+                bool valid=false;
+                const auto us=line.mid(12).toLongLong(&valid);
+                if (!valid || length<=0 || generating) continue;
+                progress=std::clamp(us*30.0/(1000000.0*length),0.,.999);
+                const QString label=preparing()?"Import":"Export";
+                message=label+QString(" · %1 %").arg(int(progress*100));
                 emit changed();
             }
         }
@@ -108,6 +175,10 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
 }
 Editor::~Editor() {
     stop();
+    for (auto job:{&analysis,&hover}) {
+        job->disconnect(this);
+        if (job->state()!=QProcess::NotRunning) {job->kill();job->waitForFinished();}
+    }
     speech.disconnect(this);
     if (speech.state()!=QProcess::NotRunning) {speech.kill();speech.waitForFinished();}
     if (recording()) {
@@ -168,13 +239,52 @@ void Editor::finishRecording() {
     if (recording()) {recorder.write("q\n"); message="Finalisation de la capture…"; emit changed();}
 }
 void Editor::error(const QString &text) {message=text; emit changed();}
+static bool isDocument(const QString &path) {
+    static const auto formats=QString("jpg jpeg png bmp webp tif tiff heic heif avif gif ico pdf ppt pptx pps ppsx odp dng cr2 cr3 nef arw raf rw2").split(' ');
+    return formats.contains(QFileInfo(path).suffix().toLower());
+}
+void Editor::queueSource(const QUrl &url) {
+    if (busy() || !url.isLocalFile()) {emit prepared(false);return;}
+    const auto path=url.toLocalFile();
+    importImage=importGray=QUrl();
+    progress=-1; speed.clear(); cancelled=false;
+    if (assets.contains(path) || isDocument(path)) {
+        const bool ok=importSource(url);
+        if (!preparing()) emit prepared(ok);
+        return;
+    }
+    thumbnailStage=false;
+    pendingDocument=pendingMotion=false;
+    cataloguing=true;
+    analysisPath=path;
+    message="Analyse · "+QFileInfo(path).fileName();
+    analysis.start(tool("ffprobe"),{"-v","error","-show_streams","-of","json",path});
+    emit changed();
+}
+void Editor::hoverPreview(const QUrl &url,int frame) {
+    if (busy() || playing() || hover.state()!=QProcess::NotRunning) return;
+    const auto a=assets.value(url.toLocalFile());
+    if (a.path.isEmpty() || a.soundOnly || a.document) return;
+    hover.disconnect(this);
+    connect(&hover,&QProcess::finished,this,[this,url,frame](int code){
+        const auto data=hover.readAllStandardOutput();
+        if (!code && !data.isEmpty())
+            emit previewReady(url,frame,QUrl("data:image/jpeg;base64,"+data.toBase64()));
+    });
+    hover.start(tool("ffmpeg"),{"-nostdin","-v","error","-ss",QString::number(frame/30.0),"-i",a.path,
+        "-threads","1","-frames:v","1","-vf","scale=180:100:force_original_aspect_ratio=decrease","-f","mjpeg","pipe:1"});
+}
+void Editor::openLocal(const QUrl &url,bool folder) {
+    if (url.isLocalFile()) QDesktopServices::openUrl(folder?QUrl::fromLocalFile(QFileInfo(url.toLocalFile()).absolutePath()):url);
+}
 bool Editor::open(const QUrl &url) {
     if (busy()) return false;
     if (!cataloguing) stop();
     const auto path=url.toLocalFile();
+    importImage=importGray=QUrl();
+    progress=-1; speed.clear();
     pendingDocument = false; pendingMotion=false;
-    static const QStringList visuals = QString("jpg jpeg png bmp webp tif tiff heic heif avif gif ico pdf ppt pptx pps ppsx odp dng cr2 cr3 nef arw raf rw2").split(' ');
-    if (visuals.contains(QFileInfo(path).suffix().toLower())) {
+    if (isDocument(path)) {
         pendingDocument = true;
         pendingWidth=1920; pendingHeight=1080;
         pendingAudio = false;
@@ -196,7 +306,10 @@ bool Editor::open(const QUrl &url) {
     if (!probe.waitForFinished(15000) || probe.exitCode()!=0) {
         error("Impossible d’ouvrir ce média."); return false;
     }
-    const auto streams=QJsonDocument::fromJson(probe.readAllStandardOutput()).object()["streams"].toArray();
+    return readStreams(path,probe.readAllStandardOutput());
+}
+bool Editor::readStreams(const QString &path,const QByteArray &json) {
+    const auto streams=QJsonDocument::fromJson(json).object()["streams"].toArray();
     QJsonObject video;
     pendingAudio = false;
     for (const auto stream : streams) {
@@ -245,43 +358,57 @@ bool Editor::loadVideo(const QString &path,const QString &original,int w,int h,c
     }
     if (cataloguing) {
         QUrl thumb;
-        if (!soundOnly) {
+        if (document && QFileInfo::exists(path+".0.jpg")) thumb=QUrl::fromLocalFile(path+".0.jpg");
+        else if (!soundOnly && !importImage.isEmpty() && path==original) thumb=importImage;
+        else if (!soundOnly) {
             const auto file=proxyDir.filePath(QUuid::createUuid().toString()+".jpg");
             if (readLayer(next,nextProfile,0).scaled(160,90,Qt::KeepAspectRatio).save(file)) thumb=QUrl::fromLocalFile(file);
         }
         remember(original,thumb);
         auto item=library.last().toMap();
+        item["gray"]=importGray;
         item["motion"]=document && pendingMotion;
+        item["kind"]=soundOnly?"Audio":document?"Images":"Vidéos";
+        item["date"]=QFileInfo(original).lastModified().toMSecsSinceEpoch();
         item["frames"]=mlt_producer_get_length(next);
         const QString ext=QFileInfo(original).suffix().toLower();
         if (QStringList{"pdf","ppt","pptx","pps","ppsx","odp"}.contains(ext)) {
             QVariantList pages;
             for (int n=0;n<mlt_producer_get_length(next);n+=150) {
-                QString file=proxyDir.filePath(QUuid::createUuid().toString()+".jpg");
-                readLayer(next,nextProfile,n).scaled(160,90,Qt::KeepAspectRatio).save(file);
+                QString file=path+"."+QString::number(n/150)+".jpg";
+                if (!QFileInfo::exists(file)) readLayer(next,nextProfile,n).scaled(160,90,Qt::KeepAspectRatio).save(file);
                 pages<<QUrl::fromLocalFile(file);
             }
             item["pages"]=pages;
         }
         library.last()=item;
+        if (soundOnly) prepareWave(original);
         assets.insert(original,{path,codec,w,h,audio,soundOnly,document,item["pages"].toList()});
         mlt_producer_close(next); mlt_profile_close(nextProfile);
         message="Média ajouté à la bibliothèque.";
         emit mediaChanged(); emit changed(); return true;
     }
     if (producer && !audioOnly) {
-        auto firstImage=readLayer(next,nextProfile,0);
-        if (firstImage.isNull()) {
-            mlt_producer_close(next); mlt_profile_close(nextProfile);
-            error("Visuel illisible."); return false;
+        QUrl thumb;
+        for (const auto &value:library) {
+            const auto asset=value.toMap();
+            if (asset["url"].toUrl().toLocalFile()==original) thumb=asset["image"].toUrl();
         }
-        auto file=proxyDir.filePath(QUuid::createUuid().toString()+".jpg");
-        firstImage.scaled(160,90,Qt::KeepAspectRatio).save(file);
-        layers.append({path,QFileInfo(original).fileName(),nextProfile,next,mlt_producer_get_length(next),pos,audio,QUrl::fromLocalFile(file)});
+        if (thumb.isEmpty()) {
+            auto firstImage=readLayer(next,nextProfile,0);
+            if (firstImage.isNull()) {
+                mlt_producer_close(next); mlt_profile_close(nextProfile);
+                error("Visuel illisible."); return false;
+            }
+            auto file=proxyDir.filePath(QUuid::createUuid().toString()+".jpg");
+            firstImage.scaled(160,90,Qt::KeepAspectRatio).save(file);
+            thumb=QUrl::fromLocalFile(file);
+        }
+        layers.append({path,QFileInfo(original).fileName(),nextProfile,next,mlt_producer_get_length(next),pos,audio,thumb});
         layers.last().original=original;
         layers.last().lane=layers.size()>1?layers[layers.size()-2].lane+1:0;
         if (audio) prepareWave(original);
-        remember(original,QUrl::fromLocalFile(file));
+        remember(original,thumb);
         updateDuration(); showFrame(false);
         message="Visuel ajouté à la tête de lecture.";
         emit mediaChanged(); emit changed(); return true;
@@ -326,6 +453,14 @@ void Editor::remember(const QString &path,const QUrl &image) {
 }
 bool Editor::importSource(const QUrl &url) {
     if (busy()) return false;
+    if (removedMedia.contains(url.toLocalFile())) {
+        library.append(removedMedia.take(url.toLocalFile()));
+        for (auto *history:{&past,&future})
+            history->removeIf([&](const QJsonObject &entry){return entry["removedMedia"].toString()==url.toLocalFile();});
+        ++revision;
+        emit mediaChanged(); emit changed();
+        return true;
+    }
     if (assets.contains(url.toLocalFile())) return true;
     cataloguing=true;
     const bool ok=open(url);
@@ -334,7 +469,8 @@ bool Editor::importSource(const QUrl &url) {
 }
 bool Editor::placeSource(const QUrl &url,int frame) {
     const QString original=url.toLocalFile();
-    if (busy() || !assets.contains(original)) return false;
+    if (!restoring && !QFileInfo::exists(original)) {error("Fichier déplacé. Utilisez Retrouver dans la bibliothèque.");return false;}
+    if (busy() || removedMedia.contains(original) || !assets.contains(original)) return false;
     const auto a=assets.value(original);
     checkpoint();
     if (!ensureCanvas()) return false;
@@ -357,14 +493,14 @@ bool Editor::ensureCanvas() {
 QVariantList Editor::audioTracks() const {
     QVariantList tracks;
     for (const auto &s : sounds)
-        tracks << QVariantMap{{"id",s.id},{"name",QFileInfo(s.path).fileName()},{"frames",s.length},{"offset",s.offset},{"wave",waves.value(s.path)}};
+        tracks << QVariantMap{{"id",s.id},{"gain",s.gain},{"waveError",failedWaves.contains(s.path)},{"silent",silentSources.contains(s.path)},{"fade",s.fade},{"in",s.in},{"sourceFrames",mlt_producer_get_length(s.reader)},{"name",QFileInfo(s.path).fileName()},{"frames",s.length},{"offset",s.offset},{"wave",waves.value(s.path)}};
     return tracks;
 }
 QVariantList Editor::visualTracks() const {
     QVariantList tracks;
     for (const auto &l : layers)
-        tracks << QVariantMap{{"id",l.id},{"name",l.name},{"frames",l.length},{"offset",l.offset},{"thumb",l.thumb},{"audio",l.audio},
-                              {"silent",silentSources.contains(l.original)},{"wave",waves.value(l.original)},{"in",l.in},{"sourceFrames",mlt_producer_get_length(l.reader)},{"aspect",double(l.profile->width)/l.profile->height},
+        tracks << QVariantMap{{"id",l.id},{"url",QUrl::fromLocalFile(l.original)},{"gain",l.gain},{"fade",l.fade},{"name",l.name},{"frames",l.length},{"offset",l.offset},{"thumb",l.thumb},{"audio",l.audio},
+                              {"waveError",failedWaves.contains(l.original)},{"silent",silentSources.contains(l.original)},{"wave",waves.value(l.original)},{"in",l.in},{"sourceFrames",mlt_producer_get_length(l.reader)},{"aspect",double(l.profile->width)/l.profile->height},
                               {"x",l.x},{"y",l.y},{"size",l.size},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane}};
     return tracks;
 }
@@ -494,6 +630,14 @@ void Editor::removeAudio(int index) {
 void Editor::prepareWave(const QString &path) {
     if (waves.contains(path) || pendingWaves.contains(path)) return;
     pendingWaves.insert(path);
+    queuedWaves.append(path);
+    startWave();
+}
+void Editor::startWave() {
+    if (queuedWaves.isEmpty() || runningWaves>=2) return;
+    const auto path=queuedWaves.takeFirst();
+    ++runningWaves;
+    failedWaves.remove(path);
     const auto png=proxyDir.filePath(QUuid::createUuid().toString()+".png");
     auto *job=new QProcess(this);
     connect(job,&QProcess::finished,this,[this,job,path,png](int code,QProcess::ExitStatus status) {
@@ -501,12 +645,27 @@ void Editor::prepareWave(const QString &path) {
         if (code==0 && status==QProcess::NormalExit) {
             if (job->readAllStandardError().contains("Peak level dB: -inf"))
                 silentSources.insert(path);
-            waves.insert(path,QUrl::fromLocalFile(png)); emit mediaChanged();
-        }
+            waves.insert(path,QUrl::fromLocalFile(png));
+            for (auto &value:library) {
+                auto item=value.toMap();
+                if (item["url"].toUrl().toLocalFile()==path && item["kind"]=="Audio") {
+                    item["wave"]=waves[path];
+                    value=item;
+                }
+            }
+        } else failedWaves.insert(path);
+        --runningWaves;
+        startWave();
+        emit mediaChanged();
         job->deleteLater();
     });
     connect(job,&QProcess::errorOccurred,this,[this,job,path](QProcess::ProcessError e) {
-        if (e==QProcess::FailedToStart) {pendingWaves.remove(path); job->deleteLater();}
+        if (e==QProcess::FailedToStart) {
+            pendingWaves.remove(path); failedWaves.insert(path);
+            --runningWaves; job->deleteLater();
+            QTimer::singleShot(0,this,&Editor::startWave);
+            emit mediaChanged();
+        }
     });
     job->start(tool("ffmpeg"),{"-nostdin","-hide_banner","-nostats","-loglevel","info","-i",path,"-filter_complex",
         "[0:a:0]astats=measure_perchannel=none:measure_overall=Peak_level,"
@@ -530,7 +689,17 @@ bool Editor::showFrame(bool sound) {
         for (const auto &l : layers) {
             const int local=pos-l.offset;
             if (local<0 || local>=l.length) continue;
-            auto image=readLayer(l.reader,l.profile,l.fixedFrame>=0?l.fixedFrame:std::min(local+l.in,mlt_producer_get_length(l.reader)-1));
+            const int frameIndex=l.fixedFrame>=0?l.fixedFrame:std::min(local+l.in,mlt_producer_get_length(l.reader)-1);
+            QImage image;
+            if (sound && l.fixedFrame<0) image=readLayer(l.reader,l.profile,frameIndex);
+            else {
+                const auto key=l.path+"#"+QString::number(frameIndex);
+                if (auto cached=pausedFrames.object(key)) image=*cached;
+                else {
+                    image=readLayer(l.reader,l.profile,frameIndex);
+                    if (!image.isNull()) pausedFrames.insert(key,new QImage(image),int(image.sizeInBytes()/1024)+1);
+                }
+            }
             int dx=image.width()*l.crop/200,dy=image.height()*l.crop/200;
             QRect sourceRect=image.rect().adjusted(dx,dy,-dx,-dy);
             QSize targetSize=sourceRect.size().scaled(picture.size()* (l.size/100.0),Qt::KeepAspectRatio);
@@ -576,7 +745,7 @@ void Editor::sendAudio(mlt_frame frame) {
         }
     };
     for (const auto &s : sounds) mixReader(s.reader,s.length,s.offset,s.in,qRound(s.gain*envelope(pos-s.offset,s.length,s.fade)));
-    for (const auto &l : layers) if (l.audio) mixReader(l.reader,l.length,l.offset,l.in,qRound(100*envelope(pos-l.offset,l.length,l.fade)));
+    for (const auto &l : layers) if (l.audio) mixReader(l.reader,l.length,l.offset,l.in,qRound(l.gain*envelope(pos-l.offset,l.length,l.fade)));
     auto &chunk=packets.emplace_back();
     chunk.bytes.resize(6400);
     auto output=reinterpret_cast<qint16*>(chunk.bytes.data());
@@ -587,14 +756,16 @@ void Editor::sendAudio(mlt_frame frame) {
         waveOutUnprepareHeader(device,&chunk.header,sizeof(WAVEHDR)); packets.pop_back();
         return;
     }
-#ifdef LOGIXEL_UI_TESTS
     int peak=0;
     for (size_t sample=0;sample<mix.size();++sample)
         peak=std::max(peak,std::abs(int(output[sample])));
+    level=peak/32768.;
+#ifdef LOGIXEL_UI_TESTS
     emit audioSubmitted(peak);
 #endif
 }
 void Editor::stop() {
+    level=0;
     timer.stop();
     if (device) {
         waveOutReset(device);
@@ -669,6 +840,7 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
     cancelled=false; diagnostics.clear(); message="Export en cours…";
     const int start=full?0:this->start;
     const int end=full?frames:this->end;
+    progress=-1; speed.clear();
     renderFrames=end-start;
     const QString seekTime=QString::number(start/30.0,'f',8);
     QStringList args={"-hide_banner","-v","error","-nostdin","-progress","pipe:1"};
@@ -744,7 +916,7 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
         QString next="comp"+QString::number(idx);
         filters << QString("[%1][layer%2]overlay=x=W*%5-w/2:y=H*%6-h/2:eof_action=pass:enable='gte(n,%3)'[%4]").arg(composite).arg(idx).arg(delay).arg(next).arg(l.x).arg(l.y);
         composite=next;
-        if (l.audio) addSound(idx,l.offset,100,l.fade,l.length);
+        if (l.audio) addSound(idx,l.offset,l.gain,l.fade,l.length);
     }
     if (!wav) for (auto v:captions) {
         auto c=v.toMap(); int at=c["at"].toInt(),limit=at+c["length"].toInt();
@@ -784,7 +956,7 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
     args << temporary;
     encoder.start(tool("ffmpeg"),args); emit changed(); return true;
 }
-void Editor::cancel() {if (busy()) {cancelled=true; if (speech.state()!=QProcess::NotRunning) speech.kill(); else encoder.kill();}}
+void Editor::cancel() {if (busy()) {cancelled=true; if (analyzing()) analysis.kill(); else if (speech.state()!=QProcess::NotRunning) speech.kill(); else encoder.kill();}}
 void Editor::transcribe() {
     if (busy() || !frames) return;
     const auto dir=qEnvironmentVariable("LOGIXEL_SPEECH",QCoreApplication::applicationDirPath()+"/speech");
