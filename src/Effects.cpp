@@ -86,7 +86,7 @@ void Editor::trackMask(int index,bool face) {
         if (assets[clip.original].document) {error("Sélectionnez un clip vidéo.");return;}
         const auto app=QCoreApplication::applicationDirPath();
         auto python=qEnvironmentVariable("LOGIXEL_PYTHON");
-        QStringList args={"--track",clip.path,QDir(qEnvironmentVariable("LOGIXEL_FFMPEG_BIN",app)).filePath("ffmpeg.exe"),
+        QStringList args={"--track",(assets[clip.original].document?clip.path:clip.original),QDir(qEnvironmentVariable("LOGIXEL_FFMPEG_BIN",app)).filePath("ffmpeg.exe"),
             QString::number((clip.in+fx["at"].toInt()-clip.offset)/30.,'f',8),QString::number(fx["length"].toInt()),
             fx.value("mx",50).toString(),fx.value("my",50).toString(),fx.value("radius",50).toString(),face?"1":"0"};
         if (!python.isEmpty()) args.prepend(qEnvironmentVariable("LOGIXEL_IMPORT_VISUAL"));
@@ -314,7 +314,7 @@ bool Editor::ensureMasks() {
         int b=std::min(l.offset+l.length,fx["at"].toInt()+fx["length"].toInt());
         int first=l.fixedFrame>=0?l.fixedFrame:std::min(l.in+a-l.offset,mlt_producer_get_length(l.reader)-1);
         const auto app=QCoreApplication::applicationDirPath();
-        QStringList args={"--masks",l.path,dir,QDir(qEnvironmentVariable("LOGIXEL_FFMPEG_BIN",app)).filePath("ffmpeg.exe"),
+        QStringList args={"--masks",assets[l.original].document?l.path:l.original,dir,QDir(qEnvironmentVariable("LOGIXEL_FFMPEG_BIN",app)).filePath("ffmpeg.exe"),
             qEnvironmentVariable("LOGIXEL_MASK",app+"/speech/u2netp.onnx"),QString::number(first/30.,'f',8),
             QString::number(l.fixedFrame>=0 || (assets[l.original].document && assets[l.original].pages.isEmpty())?1:b-a)};
         args<<maskOptions(fx);

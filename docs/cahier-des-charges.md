@@ -1,3 +1,5 @@
+> **Mise à jour Studio, décembre 2026.** Critères Studio : conserver les sources, rouvrir le format v1, tester les interactions et comparer les exports avec et sans proxy. Les objectifs historiques ci-dessous ne valent pas validation. Voir [recette et limites](recette.md).
+
 # Cahier des charges de Logixel pour Windows x64
 
 La première livraison doit permettre de réaliser un montage multipiste entièrement hors ligne. Clipchamp sert de référence pour les gestes et la disposition. Logixel conserve une interface sombre, minimaliste et sans logo. Les critères ci-dessous portent sur les commandes accessibles dans la version de développement et sur le résultat exporté.

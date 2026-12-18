@@ -27,6 +27,11 @@ class Editor : public QQuickPaintedItem {
     Q_PROPERTY(bool tracking READ tracking NOTIFY changed)
     Q_PROPERTY(double level MEMBER level NOTIFY changed)
     Q_PROPERTY(QString speed MEMBER speed NOTIFY changed)
+    Q_PROPERTY(int autosaveSeconds MEMBER autosaveSeconds)
+    Q_PROPERTY(int previewPercent MEMBER previewPercent)
+    Q_PROPERTY(bool dirty READ dirty NOTIFY changed)
+    Q_PROPERTY(QVariantList markers READ markers NOTIFY mediaChanged)
+    Q_PROPERTY(QVariantMap trackFlags READ trackFlags NOTIFY mediaChanged)
     Q_PROPERTY(int revision MEMBER revision NOTIFY changed)
     Q_PROPERTY(bool analyzing READ analyzing NOTIFY changed)
     Q_PROPERTY(int count READ count NOTIFY changed)
@@ -53,6 +58,14 @@ class Editor : public QQuickPaintedItem {
     Q_PROPERTY(QUrl thumbnail MEMBER thumbnail NOTIFY mediaChanged)
     Q_PROPERTY(QUrl linkedWave READ linkedWave NOTIFY mediaChanged)
 public:
+    bool dirty() const { return revision!=savedRevision; }
+    QVariantList markers() const { return timelineMarkers; }
+    QVariantMap trackFlags() const { return flags; }
+    Q_INVOKABLE void setMarker(int frame,QString label);
+    Q_INVOKABLE void toggleTrack(QString key,QString field);
+    Q_INVOKABLE bool isLocked(QString id) const;
+    Q_INVOKABLE bool prepareSound(QString file,int at,double begin,double finish,int tempo,int semitones);
+    Q_INVOKABLE bool saveRecovery();
     explicit Editor(QQuickItem *parent=nullptr);
     ~Editor() override;
     void paint(QPainter *painter) override;
@@ -88,8 +101,8 @@ public:
     Q_INVOKABLE bool relink(const QUrl &url,const QUrl &replacement);
     Q_INVOKABLE int uses(const QUrl &url) const;
     Q_INVOKABLE void openLocal(const QUrl &url,bool folder);
-    Q_INVOKABLE void audioSettings(bool visual,int index,int gain,int fade);
-    bool busy() const { return analyzing() || !temporary.isEmpty() || speech.state()!=QProcess::NotRunning; }
+    Q_INVOKABLE void audioSettings(bool visual,int index,int gain,int fade,int fadeOut=-1);
+    bool busy() const { return soundBake.state()!=QProcess::NotRunning || analyzing() || !temporary.isEmpty() || speech.state()!=QProcess::NotRunning; }
     bool preparing() const { return !pendingSource.isEmpty(); }
     bool recording() const {return recorder.state()!=QProcess::NotRunning;}
     Q_INVOKABLE QVariantMap captureDevices() const;
@@ -171,7 +184,7 @@ private:
     QStringList queuedWaves;
     int runningWaves=0;
     void startWave();
-    struct Sound { QString path; mlt_producer reader; int length; int offset=0; int gain=100; int in=0; int fade=0; QString id=QUuid::createUuid().toString(); };
+    struct Sound { QString path; mlt_producer reader; int length; int offset=0; int gain=100; int in=0; int fade=0,fadeOut=0; QString id=QUuid::createUuid().toString(); };
     struct Layer {
         QString path, name;
         mlt_profile profile;
@@ -186,7 +199,7 @@ private:
         int rotation=0,opacity=100,crop=0;
         int lane=0;
         int fixedFrame=-1;
-        int fade=0,gain=100;
+        int fade=0,fadeOut=0,gain=100;
         QString id=QUuid::createUuid().toString();
     };
     QList<Layer> layers;
@@ -226,6 +239,17 @@ private:
     QList<QJsonObject> past,future;
     void checkpoint();
     QTimer autosave;
+    int savedRevision=0, autosaveSeconds=5, previewPercent=100;
+    QVariantList timelineMarkers;
+    QVariantMap flags;
+    static QString laneKey(int lane) {return "v:"+QString::number(lane);}
+    bool flag(const QString &key,const QString &name) const {return flags.value(key).toMap().value(name).toBool();}
+    bool audible(const QString &key) const;
+    bool anySolo=false;
+    void refreshSolo();
+    void scheduleRecovery();
+    QProcess soundBake;
+    QSet<QString> sdrProxies;
     QString recoveryFile;
     void remember(const QString &path,const QUrl &image);
     int baseFrames=0;

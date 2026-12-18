@@ -1,9 +1,9 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 $dest=Join-Path $PSScriptRoot '../.deps/speech'
 New-Item $dest -ItemType Directory -Force | Out-Null
 function Fetch-Verified($url,$path,$sha) {
     if ((Test-Path $path) -and (Get-FileHash $path).Hash -eq $sha) {return}
-    curl.exe --fail -L --retry 2 -o "$path.part" $url
+    curl.exe --ca-native --fail -L --retry 2 -o "$path.part" $url
     if ($LASTEXITCODE -or (Get-FileHash "$path.part").Hash -ne $sha) {throw "Téléchargement invalide : $url"}
     Move-Item -LiteralPath "$path.part" -Destination $path -Force
 }

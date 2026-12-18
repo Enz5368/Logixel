@@ -2,6 +2,10 @@
 #include "Editor.h"
 #include <QGuiApplication>
 #include <QSettings>
+#include <QStandardPaths>
+#include <QJsonDocument>
+#include <QSaveFile>
+#include <QElapsedTimer>
 #include <QQmlContext>
 #include <QPalette>
 #include <QKeyEvent>
@@ -9,6 +13,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QQuickWindow>
+#include <QJSValue>
 #ifdef LOGIXEL_UI_TESTS
 #include <QtTest/qtestmouse.h>
 #include <QtTest/qtestkeyboard.h>
@@ -28,15 +33,17 @@ static bool openTestClip(Editor *editor, const QString &path) {
     return !editor->preparing() || wait.exec()==0;
 }
 
+int runWorkspaceTest(QGuiApplication &,QQuickWindow *,const QStringList &);
+
 int main(int argc,char **argv) {
     qputenv("QT_QUICK_CONTROLS_STYLE","Basic");
 
     QCoreApplication::setApplicationName("Logixel");
-#ifdef LOGIXEL_UI_TESTS
     QTemporaryDir testSettings;
     if (argc>1 && QByteArray(argv[1]).startsWith("--test-") && testSettings.isValid())
         QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,testSettings.path());
-#endif
+    if (argc>1 && QByteArray(argv[1]).startsWith("--test-"))
+        QStandardPaths::setTestModeEnabled(true);
     QSettings preferences(QSettings::IniFormat,QSettings::UserScope,"Logixel","Interactions");
     if (preferences.value("software",false).toBool() && qEnvironmentVariableIsEmpty("QT_QUICK_BACKEND"))
         qputenv("QT_QUICK_BACKEND","software");
@@ -89,7 +96,9 @@ int main(int argc,char **argv) {
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
             QTimer::singleShot(0,editor,[editor,args]{editor->loadProject(args[2]);});
         }
-        if ((args.size()==3 || args.size()==4) && args[1]=="--test-window") {
+        if (args.size()==4 && args[1]=="--test-workspace") {
+            return runWorkspaceTest(app,qobject_cast<QQuickWindow*>(engine.rootObjects().first()),args);
+        } else if ((args.size()==3 || args.size()==4) && args[1]=="--test-window") {
             auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
             if (args.size()==4) {
@@ -191,6 +200,15 @@ int main(int argc,char **argv) {
             if (!divider || !panel || !upper) return 130;
             const auto original=panel->height(), preview=upper->height();
             auto grip=[&]{return divider->mapToScene(QPointF(divider->width()/2,5)).toPoint();};
+            auto *help=window->findChild<QObject*>("timelineHelp");
+            if (!help) return 223;
+            QTest::mouseMove(window,rows->mapToScene(QPointF(rows->width()*0.11,12)).toPoint());
+            if (!QTest::qWaitFor([&]{return help->property("visible").toBool() &&
+                help->property("text").toString().contains("Alt + glisser");},1500)) return 224;
+            window->grabWindow().save(args[2]+".help.png");
+            QTest::mouseMove(window,rows->mapToScene(QPointF(rows->width()*0.8,12)).toPoint());
+            if (!QTest::qWaitFor([&]{return help->property("visible").toBool() &&
+                help->property("text").toString().contains("Maj + glisser");},1500)) return 225;
             const auto start=grip();
             QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,start);
             QTest::mouseMove(window,start-QPoint(0,100),40);
@@ -260,7 +278,10 @@ int main(int argc,char **argv) {
             editor->undoEdit(false);
             const auto imported=editor->property("library").toList();
             if (imported.size()!=urls.size()) return 124;
-            if (editor->insertSelection({imported.last(),imported.last()},300,0).isEmpty()) return 131;
+            QVariant silent;
+            for (const auto &asset:imported)
+                if (asset.toMap()["url"].toUrl()==urls.last().toUrl()) silent=asset;
+            if (editor->insertSelection({silent,silent},300,0).isEmpty()) return 131;
             const auto clips=editor->visualTracks();
             if (clips.size()!=2 || clips[1].toMap()["offset"].toInt()!=300+clips[0].toMap()["frames"].toInt()) return 132;
             editor->undoEdit(false);
@@ -283,9 +304,33 @@ int main(int argc,char **argv) {
                 if (clip.toMap()["id"]==clips.first().toMap()["id"] && std::abs(clip.toMap()["offset"].toInt()-330)<=1) relocated=true;
             if (!relocated) return 135;
             QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,to);
-            QTest::qWait(160);
+            QTest::qWait(200);
+            window->grabWindow().save(args[2]+".menu.png");
+            if (!window->property("clipMenuVisible").toBool()) return 226;
             QTest::keyClick(window,Qt::Key_Escape);
-            QTest::qWait(150);
+            QTest::qWait(250);
+            const auto body=[&](int frame) {
+                return rows->mapToScene({rows->width()*(frame-window->property("viewStart").toInt())/span,14}).toPoint();
+            };
+            QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,body(350));
+            QTest::mouseClick(window,Qt::LeftButton,Qt::ControlModifier,body(580));
+            auto selection=[&]{return window->property("clipSelection").value<QJSValue>().toVariant().toList().size();};
+            if (selection()!=2) return 227;
+            QTest::mouseClick(window,Qt::LeftButton,Qt::ControlModifier,body(580));
+            if (selection()!=1) return 228;
+            auto drag=[&](QPoint a,QPoint b,Qt::KeyboardModifiers mods) {
+                QTest::mousePress(window,Qt::LeftButton,mods,a);
+                for (int i=1;i<=5;++i) QTest::mouseMove(window,a+(b-a)*i/5,20);
+                QTest::mouseRelease(window,Qt::LeftButton,mods,b);
+                QTest::qWait(300);
+            };
+            const auto before=editor->visualTracks().size();
+            const auto y=rows->property("contentY").toReal();
+            drag(body(350),body(350)+QPoint(0,60),Qt::NoModifier);
+            if (rows->property("contentY").toReal()!=y || rows->property("count").toInt()!=1 ||
+                editor->visualTracks().last().toMap()["lane"].toInt()!=0) return 230;
+            drag(body(350),body(380)+QPoint(0,40),Qt::AltModifier);
+            if (editor->visualTracks().size()!=before+1 || qAbs(editor->visualTracks().last().toMap()["offset"].toInt()-360)>2) return 229;
             return 0;
         } else if (args.size()==4 && args[1]=="--test-linked-audio") {
             auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
@@ -414,6 +459,10 @@ int main(int argc,char **argv) {
             if (!player->playing() || player->property("cursor").toInt()<1 || editor->count()) return 155;
             QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,origin);
             if (player->playing()) return 156;
+            QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,grid->mapToScene({grid->width()*0.55,33}).toPoint());
+            QTest::qWait(100);
+            if (!player->playing() || player->property("cursor").toInt()<player->count()/3) return 222;
+            player->toggle();
             auto *track=window->findChild<QQuickItem*>("track");
             auto a=grid->mapToScene({25,15}).toPoint();
             auto b=track->mapToScene({track->width()/30.,track->height()/2}).toPoint();

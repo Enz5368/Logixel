@@ -1,3 +1,5 @@
+> **Mise à jour Studio, décembre 2026.** Pour la préécoute interactive, les catégories et les extraits traités, voir le [guide](guide.md). Voir [recette et limites](recette.md).
+
 # Logixel — Effets et sons
 
 ## Utiliser le montage

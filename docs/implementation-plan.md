@@ -1,3 +1,5 @@
+> **Mise à jour Studio, décembre 2026.** Priorités Studio : 1. Intégrité projet et export ; 2. Interactions et sons ; 3. Cache, packaging et tests. Suite : qualification sur poste vierge, profilage 4K, historique et réglages par piste. Voir [recette et limites](recette.md).
+
 # Logixel — plan d’implémentation Windows
 
 ## Point de départ au 13 décembre 2026

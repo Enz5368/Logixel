@@ -6,8 +6,49 @@ import Logixel 1.0
 
 ApplicationWindow {
     id: win
+    property bool quitAfterSave:false
+    property bool closingConfirmed:false
+    onClosing: event=>{
+        if (closingConfirmed) return
+        if (ed.busy || ed.recording || ed.tracking || ed.masking) {
+            event.accepted=false
+            notify("Une opération est en cours. Terminez-la avant de fermer.")
+        } else if (ed.dirty) {
+            event.accepted=false
+            closingDialog.open()
+        }
+    }
+    Dialog {
+        id:closingDialog;modal:true;anchors.centerIn:parent
+        title:"Enregistrer les modifications ?"
+        footer:DialogButtonBox {
+            Button {text:"Annuler";onClicked:closingDialog.close()}
+            Button {text:"Quitter sans enregistrer";onClicked:{win.closingConfirmed=true;win.close()}}
+            Button {text:"Enregistrer…";onClicked:{closingDialog.close();win.quitAfterSave=true;projectSave.portable=false;projectSave.open()}}
+        }
+    }
+    function editMarker(frame) {
+        markerBox.frame=frame
+        markerName.text=ed.markers.find(m=>m.frame===frame)?.label || ""
+        markerBox.open()
+        markerName.forceActiveFocus()
+    }
+    Dialog {
+        id:markerBox;property int frame:0
+        title:"Marqueur · "+win.tc(frame);modal:true;anchors.centerIn:parent
+        TextField {id:markerName;width:280;maximumLength:80;placeholderText:"Nom du marqueur";onAccepted:if(text.trim())markerBox.accept()}
+        onAccepted:ed.setMarker(frame,markerName.text)
+        footer:DialogButtonBox {
+            Button {text:"Supprimer";onClicked:{ed.setMarker(markerBox.frame,"");markerBox.close()}}
+            Button {text:"Annuler";onClicked:markerBox.close()}
+            Button {text:"Valider";enabled:!!markerName.text.trim();onClicked:markerBox.accept()}
+        }
+    }
+    Shortcut {sequence:win.prefs.markerKey;enabled:ed.count>0 && !ed.busy && !win.typing && !guard.visible;onActivated:win.editMarker(ed.cursor)}
+    Shortcut {sequence:"Shift+Delete";enabled:!win.typing && !guard.visible && win.clipSelection.length>0;onActivated:win.deleteClips(win.clipSelection,true)}
+
     width: 1240; height: 780; minimumWidth: 850; minimumHeight: 610
-    visible: true; title: "Logixel · Montage"
+    visible: true; title: (ed.dirty?"● ":"")+"Logixel · Montage"
     color: "#101011"
     readonly property color ink: "#f2f0eb"
     readonly property color soft: "#a3a3a8"
@@ -121,6 +162,7 @@ ApplicationWindow {
     property string query:""
     property string category:"Tous"
     property int ordering:0
+    property bool clipMenuVisible: false
     property var clipSelection: []
     property var previousOffsets:({})
     Timer {id:resetAnimation;interval:205;onTriggered:win.previousOffsets=({})}
@@ -248,7 +290,7 @@ ApplicationWindow {
     property int viewStart: 0
     property bool magnetic: prefs.magnet
     readonly property var snapPoints:{
-        const points=[]
+        const points=ed.markers.map(m=>({frame:m.frame}))
         for (const c of ed.visualTracks.concat(ed.audioTracks)) {
             points.push({id:c.id,frame:c.offset},{id:c.id,frame:c.offset+c.frames})
         }
@@ -259,6 +301,7 @@ ApplicationWindow {
     readonly property int span: Math.max(1,Math.round(extent/zoom))
     property int snapFrame:-1
     property bool movingClip:false
+    property real dragOffset:0
     property int lastSnap:-1
     onHoverFrameChanged:{
         if (hoverFrame<0) lastSnap=-1
@@ -334,8 +377,8 @@ ApplicationWindow {
             win.clipsChanged()
             if (Object.keys(win.previousOffsets).length) resetAnimation.restart()
             if (win.clipSelection.length) {
-                const ids=ed.visualTracks.concat(ed.audioTracks).map(c=>c.id)
-                const valid=win.clipSelection.filter(id=>ids.includes(id))
+                const ids=new Set(ed.visualTracks.concat(ed.audioTracks).map(c=>c.id))
+                const valid=win.clipSelection.filter(id=>ids.has(id))
                 if (valid.length!==win.clipSelection.length) win.clipSelection=valid
             }
         }
@@ -376,6 +419,7 @@ ApplicationWindow {
     }
     component Txt: Text { color: win.ink; font.pixelSize: 14; elide: Text.ElideRight }
     component Cap: Txt { color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.3 }
+    component ClipOption: MenuItem { implicitHeight: visible ? 28 : 0 }
     component MotionMenu: Menu {
         enter:Transition {
             NumberAnimation {property:"opacity";from:0;to:1;duration:win.motionTime}
@@ -398,12 +442,16 @@ ApplicationWindow {
         onDoubleClicked:win.prefs[setting]=0
         Rectangle {width:3;height:43;radius:2;anchors.centerIn:parent;color:parent.pressed || parent.containsMouse?win.mint:"#434347"}
         ToolTip.visible:containsMouse && !pressed
-        ToolTip.delay:600
+        ToolTip.delay:500
         ToolTip.text:"Glisser pour ajuster · Double-clic pour réinitialiser"
     }
     component Card: Rectangle { radius: 6; color: "#19191b"; border.color: "#343438" }
     component Action: Button {
         id: b
+        hoverEnabled:true
+        ToolTip.visible:hovered && !!text
+        ToolTip.delay:500
+        ToolTip.text:text==="+"?"Zoom avant":text==="−"?"Zoom arrière":text
         property bool accent: false
         implicitHeight: 36; implicitWidth: Math.max(72, label.implicitWidth+26)
         opacity: enabled ? 1 : 0.4
@@ -413,15 +461,45 @@ ApplicationWindow {
         contentItem: Txt { id: label; text: b.text; color: b.accent?"#19191b":win.ink
             horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; font.weight: Font.DemiBold }
     }
+    readonly property string trackHelp: ed.count
+        ? "Maj + glisser : sélectionner plusieurs clips.\nCtrl + molette : zoomer au pointeur.\n" + win.prefs.markerKey + " : ajouter un marqueur à la tête de lecture."
+        : "Importez un média avec Ctrl + O, puis glissez sa vignette ici pour commencer."
+    // One popup for the whole timeline, including projects with many clips.
+    ToolTip {
+        id: timelineHelp
+        objectName: "timelineHelp"
+        property Item target: null
+        parent: win.contentItem
+        readonly property point pointer: target ? target.mapToItem(parent,target.mouseX,target.mouseY) : Qt.point(0,0)
+        x: Math.max(8,Math.min(win.width-width-8,pointer.x-24))
+        y: pointer.y-height-16
+        margins: 8
+        delay: 500
+        padding: 12
+        width: Math.min(364,win.width-16)
+        visible: !!target && !win.clipMenuVisible && !ed.busy && !win.movingClip && !marquee.active && win.hoverFrame<0 && !guard.visible
+        text: target ? target.hint : ""
+        background: Rectangle { radius: 7; color: "#fa242428"; border.color: "#706855" }
+        contentItem: Text { text: timelineHelp.text; color: win.ink; font.pixelSize: 13; wrapMode: Text.Wrap; lineHeight: 1.35 }
+    }
+    component TimelineArea: MouseArea {
+        required property string hint
+        hoverEnabled: true
+        readonly property bool offerHelp: containsMouse && !pressed && !!hint
+        onOfferHelpChanged: {
+            if (offerHelp) timelineHelp.target=this
+            else if (timelineHelp.target===this) timelineHelp.target=null
+        }
+    }
     component ClipRows: ListView {
         id: rows
         required property bool visual
         property var groups: {
-            const clips=visual?ed.visualTracks:ed.audioTracks, result=[]
+            const clips=visual?ed.visualTracks:ed.audioTracks, result=[], byLane=new Map()
             for (let n=0;n<clips.length;++n) {
                 const lane=visual?clips[n].lane:n
-                let group=result.find(g=>g.lane===lane)
-                if (!group) {group={lane:lane,clips:[]}; result.push(group)}
+                let group=byLane.get(lane)
+                if (!group) {group={lane:lane,clips:[]}; byLane.set(lane,group); result.push(group)}
                 if (visual && clips[n].audio) group.linked=true
                 group.clips.push(Object.assign({clipIndex:n},clips[n]))
             }
@@ -439,6 +517,9 @@ ApplicationWindow {
             const ix=indexAt(point.x,point.y)
             return ix>=0?groups[ix].lane:(groups.length?groups[0].lane-1:0)
         }
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height + 1
         verticalLayoutDirection: visual ? ListView.BottomToTop : ListView.TopToBottom
         visible: count > 0
         Layout.fillWidth: true
@@ -448,7 +529,7 @@ ApplicationWindow {
         displaced: Transition {
             NumberAnimation {properties:"y";duration:win.motionTime;easing.type:Easing.OutCubic}
         }
-        readonly property int trackHeight: visual && groups.some(g=>g.linked) ? 66 : 34
+        readonly property int trackHeight: (visual && groups.some(g=>g.linked) ? 66 : 34)+win.prefs.trackExtra
         readonly property int visibleHeight: Math.min(2,count)*trackHeight
         Layout.fillHeight: true
         Layout.minimumHeight: count ? 30 : 0
@@ -460,6 +541,7 @@ ApplicationWindow {
             id: laneRow
             required property var modelData
             width: rows.width; height: rows.trackHeight
+            TimelineArea { anchors.fill: parent; acceptedButtons: Qt.NoButton; hint: win.trackHelp }
             Rectangle {
                 visible:rows.visual && win.hoverFrame>=0 && win.hoverLane===laneRow.modelData.lane
                 x:(win.hoverFrame-win.viewStart)*rows.width/win.span
@@ -476,11 +558,33 @@ ApplicationWindow {
                     width:rows.width; height:rows.trackHeight
             Rectangle {
                 id: clipBox
+                readonly property string trackKey:rows.visual?"v:"+row.modelData.lane:row.modelData.id
+                readonly property var stateFlags:ed.trackFlags[trackKey] || ({})
+                readonly property bool locked:!!stateFlags.locked
+                opacity:stateFlags.hidden?0.48:locked?0.7:1
+                Label {
+                    anchors.right:parent.right;anchors.rightMargin:8;z:7
+                    color:win.mint;background:Rectangle{color:"#e51b1b1f"}
+                    text:[clipBox.locked?"Verrou":"",clipBox.stateFlags.hidden?"Masqué":"",clipBox.stateFlags.mute?"Muet":"",clipBox.stateFlags.solo?"Solo":""].filter(Boolean).join(" · ")
+                }
+                MouseArea {
+                    visible:(!rows.visual || !!row.modelData.audio) && !clipBox.locked && clipBox.width>52
+                    enabled:!ed.busy
+                    z:5;x:10;width:parent.width-20;height:7
+                    property int gain:row.modelData.gain
+                    y:parent.height-8-(rows.visual?22:21)*(pressed?gain:row.modelData.gain)/200
+                    hoverEnabled:true;cursorShape:Qt.SizeVerCursor
+                    Rectangle {anchors.verticalCenter:parent.verticalCenter;width:parent.width;height:parent.containsMouse?2:1;color:"#b5e5d6"}
+                    ToolTip.visible:pressed || containsMouse;ToolTip.delay:pressed?0:500
+                    ToolTip.text:"Volume du clip : "+gain+" % · Glisser verticalement"
+                    onPositionChanged:m=>{if(pressed)gain=Math.max(0,Math.min(200,Math.round((clipBox.height-4-mapToItem(clipBox,0,m.y).y)*200/(rows.visual?22:21))))}
+                    onReleased:if(gain!==row.modelData.gain)ed.audioSettings(rows.visual,row.index,gain,row.modelData.fade,row.modelData.fadeOut)
+                }
                 readonly property bool shifting:rows.visual && win.hoverFrame>=0 && win.hoverLane===modelData.lane && modelData.offset>=win.hoverFrame &&
                     laneRow.modelData.clips.some(c=>c.offset<win.hoverFrame+win.dropLength && c.offset+c.frames>win.hoverFrame)
                 property real insertion:shifting?win.dropLength*row.width/win.span:0
                 Behavior on insertion {NumberAnimation {duration:win.motionTime;easing.type:Easing.OutCubic}}
-                property real translation:0
+                property real translation:win.movingClip && win.clipSelection.includes(row.modelData.id)?win.dragOffset:0
                 property real correction:0
                 Component.onCompleted:{
                     const previous=win.previousOffsets[modelData.id]
@@ -501,7 +605,7 @@ ApplicationWindow {
                 y:entrance
                 x: (modelData.offset-win.viewStart) * row.width / Math.max(1,win.span)+translation+insertion+correction
                 width: Math.max(3,modelData.frames * row.width / Math.max(1,win.span))
-                height: rows.visual && modelData.audio ? 63 : 31; clip: true; radius: 3
+                height: (rows.visual && modelData.audio ? 63 : 31)+win.prefs.trackExtra; clip: true; radius: 3
                 scale:translation!==0 && win.effects?1.015:1
                 Behavior on scale {NumberAnimation {duration:win.motionTime;easing.type:Easing.OutCubic}}
                 color: rows.visual ? "#494655" : "#304442"
@@ -514,8 +618,8 @@ ApplicationWindow {
                 Image {
                     x:rows.visual?0:-row.width*modelData.in/win.span
                     width: rows.visual ? Math.min(56,parent.width) : row.width*modelData.sourceFrames/win.span
-                    height: rows.visual?31:31*modelData.gain/100
-                    y:rows.visual?0:(31-height)/2
+                    height: rows.visual?(row.modelData.audio?31:parent.height):(31+win.prefs.trackExtra)*modelData.gain/100
+                    y:rows.visual?0:(parent.height-height)/2
                     source: rows.visual ? modelData.thumb : modelData.wave
                     opacity: rows.visual ? 1 : 0.3
                     fillMode: rows.visual ? Image.PreserveAspectCrop : Image.Stretch
@@ -527,7 +631,7 @@ ApplicationWindow {
                 }
                 Rectangle {
                     visible: rows.visual && !!modelData.audio
-                    y: 33; width: parent.width; height: 29
+                    y: 33; width: parent.width; height: parent.height-34
                     color: "#385650"; clip: true
                     Image {
                         x: rows.visual ? -row.width*modelData.in/Math.max(1,win.span) : 0
@@ -549,65 +653,98 @@ ApplicationWindow {
                     }
                 }
                 Repeater {
-                    model:(!rows.visual || row.modelData.audio) && clipBox.width>30?2:0
+                    model:!clipBox.locked && clipBox.width>30?2:0
                     delegate:Rectangle {
                         required property int index
-                        property int fade:row.modelData.fade
+                        property int fade:index?row.modelData.fadeOut:row.modelData.fade
                         width:9;height:9;radius:5;color:win.mint;z:4
-                        y:rows.visual?33:1
+                        y:rows.visual && row.modelData.audio?33:1
                         x:Math.max(6,Math.min(clipBox.width-15,(index?1-fade/row.modelData.frames:fade/row.modelData.frames)*clipBox.width-4))
                         MouseArea {
                             anchors.fill:parent;cursorShape:Qt.SizeHorCursor
-                            ToolTip.visible:pressed;ToolTip.text:(parent.fade/30).toFixed(2)+" s"
+                            hoverEnabled:true;ToolTip.visible:pressed || containsMouse;ToolTip.delay:pressed?0:500;ToolTip.text:(index?"Fondu de sortie : ":"Fondu d’entrée : ")+(parent.fade/30).toFixed(2)+" s"
                             onPositionChanged:m=>{
                                 if (!pressed) return
                                 const x=mapToItem(clipBox,m.x,0).x/clipBox.width
                                 parent.fade=Math.round(row.modelData.frames*Math.max(0,Math.min(0.5,index?1-x:x)))
                             }
-                            onReleased:ed.audioSettings(rows.visual,row.index,row.modelData.gain,parent.fade)
+                            onReleased:ed.audioSettings(rows.visual,row.index,row.modelData.gain,index?row.modelData.fade:parent.fade,index?parent.fade:row.modelData.fadeOut)
                         }
                     }
                 }
-                MouseArea {
+                TimelineArea {
                     anchors.fill: parent; enabled: !ed.busy
-                    property real origin
+                    hint: clipBox.locked ? "Piste verrouillée. Clic droit → Déverrouiller la piste pour modifier ce clip."
+                        : "Glisser à gauche ou à droite : déplacer le clip.\nAlt + glisser : dupliquer sur une nouvelle piste.\nDouble-clic : couper à cet endroit.\nCtrl + clic : ajouter ou retirer de la sélection.\nClic droit : options du clip et de la piste."
+                    preventStealing: true
+                    property point origin
                     property int initial
+                    property bool duplicate: false
                     property bool moved: false
+                    function dragFrame(point, modifiers) {
+                        return win.snapped(initial+(point.x-origin.x)*win.span/row.width,
+                                           duplicate ? Qt.AltModifier : modifiers,modelData.frames,true)
+                    }
+                    function resetDrag() {
+                        win.dragOffset=0
+                        win.movingClip=false
+                        win.snapFrame=-1
+                        moved=false
+                    }
                     cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     onPressed: mouse => {
                         win.fxId="";win.selectedFx=-1
                         timelineFocus.forceActiveFocus()
                         win.showTimeline()
                         const id=modelData.id
+                        if (mouse.button===Qt.RightButton || (mouse.modifiers & Qt.ShiftModifier)) return
                         if (mouse.modifiers & Qt.ControlModifier)
                             win.clipSelection=win.clipSelection.includes(id)?win.clipSelection.filter(v=>v!==id):win.clipSelection.concat([id])
                         else if (!win.clipSelection.includes(id)) win.clipSelection=[id]
                         if (rows.visual) {win.activeId=id; win.activeLane=modelData.lane}
-                        origin=mapToItem(row,mouse.x,0).x; initial=modelData.offset; moved=false
+                        origin=mapToItem(win.contentItem,mouse.x,mouse.y)
+                        initial=modelData.offset
+                        duplicate=!!(mouse.modifiers & Qt.AltModifier)
+                        moved=false
                     }
                     onPositionChanged: mouse => {
-                        if (!pressed) return
-                        const delta=mapToItem(row,mouse.x,0).x-origin
-                        if (Math.abs(delta)>3 || Math.abs(mouse.y-height/2)>height) moved=true
+                        if (!(pressedButtons & Qt.LeftButton) || clipBox.locked || (mouse.modifiers & Qt.ShiftModifier)) return
+                        const point=mapToItem(win.contentItem,mouse.x,mouse.y)
+                        if (Math.abs(point.x-origin.x)>3 || (rows.visual && rows.count>1 && Math.abs(point.y-origin.y)>8)) moved=true
                         if (moved) {
                             win.movingClip=true
-                            const frame=win.snapped(initial+delta*win.span/row.width,mouse.modifiers,modelData.frames,true)
-                            clipBox.translation=(frame-initial)*row.width/win.span
+                            win.dragOffset=(dragFrame(point,mouse.modifiers)-initial)*row.width/win.span
                         }
                     }
                     onReleased: mouse => {
-                        if (moved) {
-                            const frame=win.snapped(win.viewStart+clipBox.x*win.span/row.width,mouse.modifiers,modelData.frames,true)
-                            clipBox.translation=0
-                            win.movingClip=false
-                            if (win.clipSelection.length>1) ed.moveSelection(win.clipSelection,frame-initial)
-                            else if (rows.visual) ed.relocateVisual(index,frame,rows.laneAt(this,mouse.x,mouse.y))
-                            else ed.moveTrack(false,index,frame)
+                        if (mouse.button!==Qt.LeftButton) return
+                        if (mouse.modifiers & Qt.ShiftModifier) {resetDrag();return}
+                        const point=mapToItem(win.contentItem,mouse.x,mouse.y)
+                        if (!clipBox.locked && (moved || Math.abs(point.x-origin.x)>3)) {
+                            const frame=dragFrame(point,mouse.modifiers)
+                            // An empty margin isn't a new lane. Only drop onto an actual visible row.
+                            const pos=mapToItem(rows,mouse.x,mouse.y)
+                            const dest=rows.indexAt(pos.x+rows.contentX,pos.y+rows.contentY)
+                            const lane=rows.visual && dest>=0 && pos.y>=0 && pos.y<rows.height
+                                && Math.abs(point.y-origin.y)>8 ? rows.groups[dest].lane : modelData.lane
+                            resetDrag()
+                            if (duplicate || (mouse.modifiers & Qt.AltModifier)) {
+                                const list=rows.visual ? visualRows : audioRows
+                                const before=list.count
+                                ed.copyClip(rows.visual,index)
+                                ed.pasteClip(frame)
+                                Qt.callLater(function() {
+                                    if (list.count>before) list.positionViewAtEnd()
+                                })
+                            }
+                            else if (win.clipSelection.length>1) ed.moveSelection(win.clipSelection,frame-initial)
+                            else if (rows.visual && (lane!==modelData.lane || frame!==initial)) ed.relocateVisual(index,frame,lane)
+                            else if (!rows.visual && frame!==initial) ed.moveTrack(false,index,frame)
                         }
-                        else ed.seek(win.viewStart+Math.floor(mapToItem(row,mouse.x,0).x*win.span/row.width))
+                        else if (!(mouse.modifiers & Qt.ControlModifier)) ed.seek(win.viewStart+Math.floor(mapToItem(row,mouse.x,0).x*win.span/row.width))
                     }
-                    onCanceled:{clipBox.translation=0;win.movingClip=false}
-                    onDoubleClicked: mouse => { const frame=win.viewStart+Math.floor(mapToItem(row,mouse.x,0).x*win.span/row.width); if (frame>modelData.offset && frame<modelData.offset+modelData.frames) {
+                    onCanceled:resetDrag()
+                    onDoubleClicked: mouse => { const frame=win.viewStart+Math.floor(mapToItem(row,mouse.x,0).x*win.span/row.width); if (!clipBox.locked && frame>modelData.offset && frame<modelData.offset+modelData.frames) {
                             win.cutFrame=frame
                             if (win.effects) cutPulse.restart()
                             if (rows.visual) ed.splitVisual(index,frame)
@@ -617,40 +754,53 @@ ApplicationWindow {
                     onClicked:mouse=>{
                         if (mouse.button!==Qt.RightButton) return
                         menuLoader.active=true
-                        menuLoader.item.popup()
+                        const p=mapToItem(win.contentItem,mouse.x,mouse.y)
+                        const menu=menuLoader.item
+                        menu.popup(Math.max(8,Math.min(p.x,win.width-menu.width-8)),
+                                   Math.max(8,Math.min(p.y,win.height-menu.height-8)))
                     }
                     Loader {
                         id:menuLoader
                         function release() {if (item && !item.visible) active=false}
                         active:false
                         sourceComponent:MotionMenu {
+                            width: 256
+                            onVisibleChanged:win.clipMenuVisible=visible
+                            parent: win.contentItem
+                            height: Math.min(implicitHeight,win.height-24)
                             onClosed:Qt.callLater(menuLoader.release)
-                        MenuItem {text:"Fondu entrée et sortie · 1 s";onTriggered:ed.fadeClip(rows.visual,index,30)}
-                        MenuItem {text:"Retirer les fondus";onTriggered:ed.fadeClip(rows.visual,index,0)}
-                        MenuItem {text:"Supprimer la piste…";onTriggered:win.deleteClips(laneRow.modelData.clips.map(c=>c.id),false,true)}
-                        MenuItem {text:"Répéter le son…";visible:!rows.visual;onTriggered:{repeatAudio.soundIndex=row.index;repeatAudio.open()}}
-                        MenuItem {text:"Volume et fondus…";visible:!rows.visual || !!modelData.audio;onTriggered:audioDialog.edit(rows.visual,index,modelData)}
-                        MenuItem {
+                        ClipOption {text:clipBox.locked?"Déverrouiller la piste":"Verrouiller la piste";onTriggered:ed.toggleTrack(clipBox.trackKey,"locked")}
+                        ClipOption {visible:rows.visual;text:clipBox.stateFlags.hidden?"Afficher la piste":"Masquer la piste";onTriggered:ed.toggleTrack(clipBox.trackKey,"hidden")}
+                        ClipOption {text:clipBox.stateFlags.mute?"Réactiver le son de la piste":"Rendre la piste muette";onTriggered:ed.toggleTrack(clipBox.trackKey,"mute")}
+                        ClipOption {text:clipBox.stateFlags.solo?"Quitter le solo":"Écouter la piste en solo";onTriggered:ed.toggleTrack(clipBox.trackKey,"solo")}
+                        MenuSeparator {}
+
+                        ClipOption {text:"Fondu entrée et sortie · 1 s";onTriggered:ed.fadeClip(rows.visual,index,30)}
+                        ClipOption {text:"Retirer les fondus";onTriggered:ed.fadeClip(rows.visual,index,0)}
+                        ClipOption {text:"Supprimer la piste…";onTriggered:win.deleteClips(laneRow.modelData.clips.map(c=>c.id),false,true)}
+                        ClipOption {text:"Répéter le son…";visible:!rows.visual;onTriggered:{repeatAudio.soundIndex=row.index;repeatAudio.open()}}
+                        ClipOption {text:"Volume et fondus…";visible:!rows.visual || !!modelData.audio;onTriggered:audioDialog.edit(rows.visual,index,modelData)}
+                        ClipOption {
                             visible:!rows.visual || !!modelData.audio
                             text:modelData.gain?"Couper le son":"Rétablir le son"
-                            onTriggered:ed.audioSettings(rows.visual,index,modelData.gain?0:100,modelData.fade)
+                            onTriggered:ed.audioSettings(rows.visual,index,modelData.gain?0:100,modelData.fade,modelData.fadeOut)
                         }
-                        MenuItem {text:"Copier";onTriggered:ed.copyClip(rows.visual,index)}
-                        MenuItem {text:"Dupliquer";onTriggered:{ed.copyClip(rows.visual,index);ed.pasteClip(modelData.offset+modelData.frames)}}
-                        MenuItem {text:"Transformer…";visible:rows.visual;onTriggered:geometryDialog.edit(index)}
-                        MenuItem { text:"Détacher le son"; visible: rows.visual && !!modelData.audio; onTriggered: ed.detachAudio(index) }
-                        MenuItem { text:"Monter la piste"; visible: rows.visual; enabled:index<ed.visualTracks.length-1; onTriggered: ed.raiseLayer(index,1) }
-                        MenuItem { text:"Descendre la piste"; visible: rows.visual; enabled:index>0; onTriggered: ed.raiseLayer(index,-1) }
-                        MenuItem { text: rows.visual ? "Taille · 50 %" : "Volume · 50 %"; onTriggered: ed.adjustTrack(rows.visual,index,50) }
-                        MenuItem { text: rows.visual ? "Taille · 75 %" : "Volume · 75 %"; onTriggered: ed.adjustTrack(rows.visual,index,75) }
-                        MenuItem { text: rows.visual ? "Taille · 100 %" : "Volume · 100 %"; onTriggered: ed.adjustTrack(rows.visual,index,100) }
-                        MenuItem {text:"Supprimer et refermer l’espace";visible:rows.visual;onTriggered:win.deleteClips([modelData.id],true)}
-                        MenuItem { text:"Retirer le clip"; onTriggered:win.deleteClips(win.clipSelection.includes(modelData.id)?win.clipSelection:[modelData.id]) }
+                        ClipOption {text:"Copier";onTriggered:ed.copyClip(rows.visual,index)}
+                        ClipOption {text:"Dupliquer";onTriggered:{ed.copyClip(rows.visual,index);ed.pasteClip(modelData.offset+modelData.frames)}}
+                        ClipOption {text:"Transformer…";visible:rows.visual;onTriggered:geometryDialog.edit(index)}
+                        ClipOption { text:"Détacher le son"; visible: rows.visual && !!modelData.audio; onTriggered: ed.detachAudio(index) }
+                        ClipOption { text:"Monter la piste"; visible: rows.visual; enabled:index<ed.visualTracks.length-1; onTriggered: ed.raiseLayer(index,1) }
+                        ClipOption { text:"Descendre la piste"; visible: rows.visual; enabled:index>0; onTriggered: ed.raiseLayer(index,-1) }
+                        ClipOption { text: rows.visual ? "Taille · 50 %" : "Volume · 50 %"; onTriggered: ed.adjustTrack(rows.visual,index,50) }
+                        ClipOption { text: rows.visual ? "Taille · 75 %" : "Volume · 75 %"; onTriggered: ed.adjustTrack(rows.visual,index,75) }
+                        ClipOption { text: rows.visual ? "Taille · 100 %" : "Volume · 100 %"; onTriggered: ed.adjustTrack(rows.visual,index,100) }
+                        ClipOption {text:"Supprimer et refermer l’espace";visible:rows.visual;onTriggered:win.deleteClips([modelData.id],true)}
+                        ClipOption { text:"Retirer le clip"; onTriggered:win.deleteClips(win.clipSelection.includes(modelData.id)?win.clipSelection:[modelData.id]) }
                         }
                     }
                 }
                 Repeater {
-                    model: clipBox.width>18 ? 2 : 0
+                    model: !clipBox.locked && clipBox.width>18 ? 2 : 0
                     delegate: Rectangle {
                         required property int index
                         x: index===0 ? 0 : clipBox.width-width
@@ -674,8 +824,10 @@ ApplicationWindow {
                                 y:-122;x:-72;padding:2
                                 Image {width:144;height:80;source:trimMouse.trimImage;cache:false;fillMode:Image.PreserveAspectFit}
                             }
-                            ToolTip.visible:pressed
-                            ToolTip.text:win.tc(Math.max(1,row.modelData.frames+(index?delta:-delta)))
+                            ToolTip.visible:pressed || containsMouse
+                            ToolTip.delay:pressed?0:500
+                            ToolTip.text:pressed ? win.tc(Math.max(1,row.modelData.frames+(index?delta:-delta)))
+                                                : (index ? "Glisser pour ajuster la fin du clip" : "Glisser pour ajuster le début du clip")
                             onPressed:mouse=>{origin=mapToItem(row,mouse.x,0).x;delta=0}
                             onPositionChanged:mouse=>{
                                 if (!pressed) return
@@ -872,7 +1024,15 @@ ApplicationWindow {
             }
         }
     }
-    FileDialog {id: projectSave; property bool portable:false; fileMode: FileDialog.SaveFile; defaultSuffix:"logixel"; nameFilters:["Projet Logixel (*.logixel)"]; onAccepted: {if (ed.saveProject(selectedFile,portable)) win.notify("✓  Projet enregistré")}}
+    FileDialog {id: projectSave; property bool portable:false; fileMode: FileDialog.SaveFile; defaultSuffix:"logixel"; nameFilters:["Projet Logixel (*.logixel)"]; onRejected:win.quitAfterSave=false
+        onAccepted: {
+            const quit=win.quitAfterSave
+            win.quitAfterSave=false
+            if (ed.saveProject(selectedFile,portable)) {
+                win.notify("✓  Projet enregistré")
+                if (quit) win.close()
+            } else win.notify(ed.status)
+        }}
     Shortcut {sequence:"Ctrl+S"; enabled:!ed.busy; onActivated:{projectSave.portable=false; projectSave.open()}}
     Shortcut {sequence:"Ctrl+Z";enabled:!typing && !guard.visible;onActivated:win.history(false)}
     Shortcut {sequence:"Ctrl+Y";enabled:!typing && !guard.visible;onActivated:win.history(true)}
@@ -888,7 +1048,7 @@ ApplicationWindow {
     FileDialog {id: save; title: win.exportFull ? "Exporter le montage" : "Exporter la sélection"; fileMode: FileDialog.SaveFile; defaultSuffix: outputType.currentText; nameFilters: [outputType.currentText.toUpperCase()+" (*."+outputType.currentText+")"]; onAccepted:exportPanel.begin(selectedFile)}
     Shortcut {sequence: "Ctrl+O"; enabled: !ed.busy; onActivated: pick.open()}
     readonly property bool typing:activeFocusItem instanceof TextInput || activeFocusItem instanceof TextEdit
-    Shortcut {sequence: "Space";enabled:!typing && !guard.visible; onActivated: win.sourceView?sourceMonitor.toggle():ed.toggle()}
+    Shortcut {sequence: win.prefs.playKey;enabled:!typing && !guard.visible; onActivated: win.sourceView?sourceMonitor.toggle():ed.toggle()}
     Shortcut {sequence: "I"; enabled:!typing && !guard.visible; onActivated: ed.mark(true)}
     Shortcut {sequence: "O"; enabled:!typing && !guard.visible; onActivated: ed.mark(false)}
     Shortcut {sequence: "Left"; enabled:!typing && !guard.visible; onActivated: ed.seek(ed.cursor-1)}
@@ -907,6 +1067,7 @@ ApplicationWindow {
             Action {text:ed.recording?"Arrêter la capture":"Capturer";enabled:!ed.busy||ed.recording;onClicked:ed.recording?ed.finishRecording():captureDialog.open()}
             Action {text:"Projet"; onClicked:projectMenu.popup()
                 MotionMenu {id:projectMenu
+                    MenuItem {text:"Marqueur à la tête de lecture… ("+win.prefs.markerKey+")";enabled:ed.count>0 && !ed.busy;onTriggered:win.editMarker(ed.cursor)}
                     MenuItem {text:"Modèle · Reportage";onTriggered:ed.applyTemplate(0)}
                     MenuItem {text:"Modèle · Chapitres";onTriggered:ed.applyTemplate(1)}
                     MenuItem {text:win.showProperties?"Masquer les propriétés":"Afficher les propriétés";onTriggered:win.showProperties=!win.showProperties}
@@ -1003,7 +1164,7 @@ ApplicationWindow {
                                 MouseArea {
                                     id:fxDrag
                                     ToolTip.visible:containsMouse && !pressed
-                                    ToolTip.delay:550
+                                    ToolTip.delay:500
                                     ToolTip.text:modelData[1]+(fxCategory.currentIndex===8?" · Glisser sur une jonction":" · Glisser sur un clip")
                                     objectName:"fx-"+modelData[0]
                                     anchors.fill:parent;anchors.rightMargin:win.fxGrid?0:64;anchors.bottomMargin:win.fxGrid?34:0
@@ -1228,7 +1389,7 @@ ApplicationWindow {
                 ColumnLayout {anchors.fill: parent; anchors.margins: 12; spacing: 8
                     Cap {text: win.sourceView?"Aperçu du média":"Aperçu du montage"}
                     Rectangle {Layout.fillWidth: true; Layout.fillHeight: true; color: "#161616"; radius: 4; clip: true
-                        Preview {id: ed; objectName: "editor"; anchors.fill: parent}
+                        Preview {id: ed; autosaveSeconds:win.prefs.autosaveSeconds;previewPercent:win.prefs.previewPercent; objectName: "editor"; anchors.fill: parent}
                         MouseArea {
                             z:20;anchors.fill:parent;visible:win.pickingColor
                             cursorShape:Qt.CrossCursor
@@ -1466,7 +1627,13 @@ ApplicationWindow {
                     }
                     Cap {text: "Propriétés"}
                     Txt {text: "Source"; font.weight: Font.DemiBold}
-                    Txt {text: ed.description||"—"; color: win.soft; Layout.fillWidth: true; wrapMode: Text.Wrap}
+                    Txt {text: ed.description||"—"; color: win.soft; Layout.fillWidth: true; wrapMode: Text.Wrap
+                        TimelineArea {
+                            anchors.fill: parent; acceptedButtons: Qt.NoButton
+                            hint: ed.description==="Montage multipiste"
+                                ? "Superposez vos médias en glissant leurs vignettes sur différentes pistes.\nGlissez un clip pour le déplacer. Double-cliquez pour le couper.\n"+win.trackHelp : ""
+                        }
+                    }
                     Rectangle {Layout.fillWidth: true; height: 1; color: "#343438"}
                     Txt {text: "Export"; font.weight: Font.DemiBold}
                     ComboBox {id:outputType; model:["mp4","gif","wav"]; Layout.fillWidth:true}
@@ -1488,6 +1655,36 @@ ApplicationWindow {
         }
         Card {
             id: workspace
+            // Shift-drag selects intersecting clips on all visible lanes.
+            DragHandler {
+                id:marquee
+                target:null;acceptedModifiers:Qt.ShiftModifier
+                grabPermissions:PointerHandler.CanTakeOverFromAnything
+                onActiveChanged:if (!active && selectionRect.width>3) {
+                    const ids=[]
+                    for (const list of [visualRows,audioRows]) {
+                        for (let i=0;i<list.count;i++) {
+                            const lane=list.itemAtIndex(i)
+                            if (!lane) continue
+                            const p=lane.mapToItem(workspace,0,0)
+                            const top=list.mapToItem(workspace,0,0).y
+                            if (Math.max(p.y,top,selectionRect.y)>=Math.min(p.y+lane.height,top+list.height,selectionRect.y+selectionRect.height)) continue
+                            for(const c of lane.modelData.clips) {
+                                const left=p.x+(c.offset-win.viewStart)*list.width/win.span
+                                if(left<selectionRect.x+selectionRect.width && left+c.frames*list.width/win.span>selectionRect.x) ids.push(c.id)
+                            }
+                        }
+                    }
+                    win.clipSelection=ids
+                }
+            }
+            Rectangle {
+                id:selectionRect;z:20;visible:marquee.active
+                x:Math.min(marquee.centroid.pressPosition.x,marquee.centroid.position.x)
+                y:Math.min(marquee.centroid.pressPosition.y,marquee.centroid.position.y)
+                width:Math.abs(marquee.translation.x);height:Math.abs(marquee.translation.y)
+                color:"#304fbfae";border.color:win.mint
+            }
             objectName: "workspace"
             visible: !win.immersive
             Layout.fillWidth: true
@@ -1525,7 +1722,7 @@ ApplicationWindow {
                     win.prefs.timelineHeight = 0
                 }
                 ToolTip.visible: containsMouse && !pressed
-                ToolTip.delay: 650
+                ToolTip.delay:500
                 ToolTip.text: "Glisser pour redimensionner le montage · Double-clic pour rétablir la hauteur automatique"
                 Rectangle {
                     anchors.centerIn: parent
@@ -1564,7 +1761,7 @@ ApplicationWindow {
             ColumnLayout {anchors.fill: parent; anchors.margins: 14; spacing: 7
                 RowLayout {Layout.fillWidth: true; Cap {text:win.hoverFrame>=0 ? "Piste "+win.hoverLane+" · "+win.tc(win.hoverFrame) : "Montage"} Item {Layout.fillWidth:true}
                     Action {text:"Supprimer l’effet…";visible:win.selectedFx>=0;onClicked:win.removeFx(win.selectedFx)}
-                    Action {objectName:"deleteSelection";text:win.width<1024?"Suppr":"Supprimer…";visible:win.clipSelection.length>0;enabled:!ed.busy;onClicked:win.deleteClips(win.clipSelection)}
+                    Action {objectName:"deleteSelection";text:(win.width<1024?"Suppr":"Supprimer…")+(win.clipSelection.length>1 ? " ("+win.clipSelection.length+")" : "");visible:win.clipSelection.length>0;enabled:!ed.busy;onClicked:win.deleteClips(win.clipSelection)}
                     Action {text:"−";implicitWidth:32;onClicked:win.changeZoom(0.5)}
                     Action {text:"+";implicitWidth:32;onClicked:win.changeZoom(2)}
                     Action {text:win.magnetic?"Aimant actif":"Aimant inactif";onClicked:prefs.magnet=!prefs.magnet}
@@ -1580,6 +1777,22 @@ ApplicationWindow {
                         height:parent.height;color:"#554e756b";border.color:win.mint;z:2
                     }
                     id: ruler
+                    Repeater {
+                        model:ed.markers
+                        delegate:Rectangle {
+                            required property var modelData
+                            x:(modelData.frame-win.viewStart)*ruler.width/win.span-5
+                            visible:x>=-5 && x<ruler.width-5
+                            width:11;height:13;radius:2;color:win.mint;z:4
+                            MouseArea {
+                                anchors.fill:parent;hoverEnabled:true
+                                onClicked:ed.seek(modelData.frame)
+                                onDoubleClicked:win.editMarker(modelData.frame)
+                                ToolTip.visible:containsMouse;ToolTip.delay:500
+                                ToolTip.text:modelData.label+" · Double-clic pour modifier"
+                            }
+                        }
+                    }
                     onWidthChanged:win.hoverFrame=-1
                     Rectangle {
                         visible: !ed.baseFrames && (ed.first>0 || ed.limit<ed.count)
@@ -1592,8 +1805,9 @@ ApplicationWindow {
                         color: "#9bc8bc"
                         z: 1
                     }
-                    MouseArea {
+                    TimelineArea {
                         anchors.fill: parent
+                        hint: "Cliquez ou glissez pour déplacer la tête de lecture.\nI et O : définir le début et la fin à exporter.\n"+win.prefs.markerKey+" : poser un marqueur."
                         enabled: ed.count>0 && !ed.busy
                         function scrub(x) {
                             win.showTimeline()
@@ -1693,7 +1907,7 @@ ApplicationWindow {
                                     if (!fxRow.fx.locked && m.button===Qt.LeftButton) ed.splitEffect(fxRow.index,Math.round(win.viewStart+mapToItem(fxRow,m.x,0).x*win.span/fxRow.width))
                                 }
                                 ToolTip.visible:containsMouse && !pressed && !fxMenu.visible
-                                ToolTip.delay:550
+                                ToolTip.delay:500
                                 ToolTip.text:win.fxName(fxRow.fx.type)+" · Double-clic pour scinder · Clic droit pour régler"
                                 MotionMenu {
                                     id:fxMenu
@@ -1747,17 +1961,15 @@ ApplicationWindow {
                     }
                     Txt {anchors.centerIn:parent; visible: !ed.count; text:"Glissez un média ici"; color:win.soft}
 
-                    MouseArea {
+                    TimelineArea {
                         anchors.fill: parent
-                        enabled: ed.count > 0 && !ed.busy && !ed.audioOnly
+                        hint: ed.baseFrames ? "Cliquez pour déplacer la tête de lecture.\nDouble-cliquez pour couper à cet endroit." : win.trackHelp
+                        acceptedButtons: ed.count && !ed.audioOnly ? Qt.LeftButton : Qt.NoButton
+                        enabled: !ed.busy
                         function frameAt(x) { return Math.max(0, Math.min(ed.count - 1, win.viewStart+Math.floor(x * win.span / width))) }
                         onPressed: mouse => ed.selectAt(frameAt(mouse.x))
                         onPositionChanged: mouse => { if (pressed) ed.selectAt(frameAt(mouse.x)) }
                         onDoubleClicked: mouse => { if (ed.baseFrames) ed.splitAt(frameAt(mouse.x)) }
-                        ToolTip.visible: ed.baseFrames>0 && containsMouse && !pressed
-                        hoverEnabled: true
-                        ToolTip.delay: 800
-                        ToolTip.text: "Double-cliquez pour scinder à cette image"
                     }
                 }
                 Rectangle {
@@ -1778,8 +1990,9 @@ ApplicationWindow {
                             Txt { anchors.centerIn: parent; width: Math.max(0,parent.width-8); horizontalAlignment: Text.AlignHCenter; text: ed.audioOnly ? ed.name : "Son lié · " + (index+1) }
                         }
                     }
-                    MouseArea {
+                    TimelineArea {
                         anchors.fill: parent; enabled: !ed.busy
+                        hint: "Son lié : cliquez pour vous positionner.\nDouble-cliquez pour couper le son et l’image ensemble."
                         function frameAt(x) { return Math.min(ed.count-1, win.viewStart+Math.floor(x * win.span / width)) }
                         onPressed: mouse => ed.selectAt(frameAt(mouse.x))
                         onDoubleClicked: mouse => { if (ed.baseFrames) ed.splitAt(frameAt(mouse.x)) }

@@ -19,10 +19,10 @@ QJsonObject Editor::snapshot() const {
         sources.append(item.toMap().value("url").toUrl().toLocalFile());
     for (const auto &l : layers)
         clips.append(QJsonObject{{"id",l.id},{"source",l.original},{"at",l.offset},{"in",l.in},{"length",l.length},
-                                 {"gain",l.gain},{"audio",l.audio},{"size",l.size},{"x",l.x},{"y",l.y},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane},{"fixedFrame",l.fixedFrame},{"fade",l.fade}});
+                                 {"gain",l.gain},{"audio",l.audio},{"size",l.size},{"x",l.x},{"y",l.y},{"rotation",l.rotation},{"opacity",l.opacity},{"crop",l.crop},{"lane",l.lane},{"fixedFrame",l.fixedFrame},{"fade",l.fade},{"fadeOut",l.fadeOut}});
     for (const auto &s : sounds)
-        audio.append(QJsonObject{{"id",s.id},{"source",s.path},{"at",s.offset},{"in",s.in},{"length",s.length},{"gain",s.gain},{"fade",s.fade}});
-    return {{"version",1},{"sources",sources},{"visual",clips},{"audio",audio},
+        audio.append(QJsonObject{{"id",s.id},{"source",s.path},{"at",s.offset},{"in",s.in},{"length",s.length},{"gain",s.gain},{"fade",s.fade},{"fadeOut",s.fadeOut}});
+    return {{"markers",QJsonArray::fromVariantList(timelineMarkers)},{"tracks",QJsonObject::fromVariantMap(flags)},{"version",1},{"sources",sources},{"visual",clips},{"audio",audio},
             {"effects",QJsonArray::fromVariantList(effects)},{"captions",QJsonArray::fromVariantList(captions)},{"cursor",pos},{"first",start},{"limit",end}};
 }
 
@@ -36,17 +36,13 @@ void Editor::checkpoint() {
     past.append(snapshot());
     if (past.size()>80) past.removeFirst();
     future.clear();
-    if (recoveryFile.isEmpty() && QCoreApplication::arguments().size()<=3 &&
-        !QCoreApplication::arguments().value(1).startsWith("--test")) {
-        const auto folder=recoveryFolder().toLocalFile();
-        if (QDir().mkpath(folder)) recoveryFile=folder+"/"+QUuid::createUuid().toString(QUuid::WithoutBraces)+".logixel";
-    }
-    autosave.start(900);
+    scheduleRecovery();
 }
 
 bool Editor::saveProject(const QUrl &url,bool portable) {
     if (busy() || !url.isLocalFile()) return false;
     const QFileInfo target(url.toLocalFile());
+    if (assets.contains(target.absoluteFilePath())) {error("Impossible de remplacer un média source.");return false;}
     auto doc=snapshot();
     QJsonObject paths;
     QDir dir=target.dir();
@@ -68,7 +64,7 @@ bool Editor::saveProject(const QUrl &url,bool portable) {
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes)!=bytes.size() || !file.commit()) {
         error("Échec de l’enregistrement : "+file.errorString()); return false;
     }
-    if (target.absoluteFilePath()!=recoveryFile) {message="Projet enregistré · "+target.fileName(); emit changed();}
+    if (target.absoluteFilePath()!=recoveryFile) {savedRevision=revision; message="Projet enregistré · "+target.fileName(); emit changed();}
     return true;
 }
 
@@ -120,6 +116,8 @@ bool Editor::restore(const QJsonObject &state) {
     for (const auto &l:layers) {mlt_producer_close(l.reader); mlt_profile_close(l.profile);}
     for (const auto &s:sounds) mlt_producer_close(s.reader);
     layers.clear(); sounds.clear(); frames=pos=start=end=selected=0;
+    timelineMarkers=state["markers"].toArray().toVariantList();
+    flags=state["tracks"].toObject().toVariantMap();
     effects.clear();
     for (const auto &v:state["effects"].toArray()) {
         auto m=v.toObject();
@@ -157,10 +155,12 @@ bool Editor::restore(const QJsonObject &state) {
                 l.id=c["id"].toString(l.id); l.lane=c["lane"].toInt(l.lane);
                 l.gain=std::clamp(c["gain"].toInt(100),0,200);
                 l.fade=std::clamp(c["fade"].toInt(),0,length/2);
+                l.fadeOut=std::clamp(c["fadeOut"].toInt(l.fade),0,length/2);
             } else {
                 if (!assets[key].soundOnly && !addAudio(key)) return false;
                 auto &s=sounds.last(); s.in=in; s.offset=offset; s.length=length; s.gain=std::clamp(c["gain"].toInt(100),0,200);
                 s.id=c["id"].toString(s.id); s.fade=std::clamp(c["fade"].toInt(),0,length/2);
+                s.fadeOut=std::clamp(c["fadeOut"].toInt(s.fade),0,length/2);
             }
         }
     }
@@ -194,22 +194,23 @@ void Editor::undoEdit(bool redo) {
     }
     to.append(current);
     if (libraryOnly) {
-        autosave.start(900);
+        scheduleRecovery();
         emit mediaChanged(); emit changed();
         return;
     }
     restoring=true;
     bool ok=restore(target); restoring=false;
     if (!ok) error("Impossible de restaurer cette modification.");
-    autosave.start(900);
+    scheduleRecovery();
 }
 
 void Editor::detachAudio(int i) {
+    if (!restoring && i>=0 && (i<layers.size() && flag(laneKey(layers[i].lane),"locked"))) return;
     if (busy() || i<0 || i>=layers.size() || !layers[i].audio) return;
     checkpoint(); stop();
     auto &l=layers[i];
     if (!addAudio(l.original)) return;
-    auto &s=sounds.last(); s.offset=l.offset; s.length=l.length; s.in=l.in; s.gain=l.gain; s.fade=l.fade; l.audio=false;
+    auto &s=sounds.last(); s.offset=l.offset; s.length=l.length; s.in=l.in; s.gain=l.gain; s.fade=l.fade; s.fadeOut=l.fadeOut; l.audio=false;
     for (auto &v:effects) {
         auto fx=v.toMap();
         const QStringList audioTypes={"mute","quiet","boost","lowpass","highpass","monoAudio","left","right","phase"};
@@ -221,6 +222,7 @@ void Editor::detachAudio(int i) {
 }
 
 void Editor::trimClip(bool visual,int i,bool left,int delta) {
+    if (!restoring && i>=0 && (visual ? i<layers.size() && flag(laneKey(layers[i].lane),"locked") : i<sounds.size() && flag(sounds[i].id,"locked"))) return;
     if (busy() || !delta || i<0 || i>=(visual?layers.size():sounds.size())) return;
     auto trim=[&](auto &clip){
         int max=mlt_producer_get_length(clip.reader)-clip.in;
@@ -229,16 +231,25 @@ void Editor::trimClip(bool visual,int i,bool left,int delta) {
             if (visual && assets[layers[i].original].document) max=30*3600*12;
             delta=std::clamp(delta,1-clip.length,max-clip.length);
         }
+        if (visual) for (const auto &other:layers) {
+            if (other.id==clip.id || other.lane!=layers[i].lane) continue;
+            if (left && other.offset+other.length<=clip.offset)
+                delta=std::max(delta,other.offset+other.length-clip.offset);
+            if (!left && other.offset>=clip.offset+clip.length)
+                delta=std::min(delta,other.offset-clip.offset-clip.length);
+        }
         if (!delta) return;
         checkpoint();
         if (left) {clip.in+=delta; clip.offset+=delta; clip.length-=delta;}
         else clip.length+=delta;
+        clip.fade=std::min(clip.fade,clip.length/2);clip.fadeOut=std::min(clip.fadeOut,clip.length/2);
     };
     stop(); if (visual) trim(layers[i]); else trim(sounds[i]);
     updateDuration(); if (frames) showFrame(false); emit mediaChanged(); emit changed();
 }
 
 void Editor::raiseLayer(int i,int direction) {
+    if (!restoring && i>=0 && (i<layers.size() && flag(laneKey(layers[i].lane),"locked"))) return;
     if (busy() || i<0 || i>=layers.size()) return;
     const int lane=layers[i].lane;
     int next=lane;
@@ -246,8 +257,12 @@ void Editor::raiseLayer(int i,int direction) {
         if (direction>0 && l.lane>lane && (next==lane || l.lane<next)) next=l.lane;
         if (direction<0 && l.lane<lane && (next==lane || l.lane>next)) next=l.lane;
     }
-    if (next==lane) return;
+    if (next==lane || flag(laneKey(next),"locked")) return;
     checkpoint();
+    const auto old=flags.take(laneKey(lane));
+    const auto other=flags.take(laneKey(next));
+    if (old.isValid()) flags[laneKey(next)]=old;
+    if (other.isValid()) flags[laneKey(lane)]=other;
     for (auto &l:layers) {if (l.lane==lane) l.lane=next; else if (l.lane==next) l.lane=lane;}
     std::stable_sort(layers.begin(),layers.end(),[](const auto &a,const auto &b){return a.lane<b.lane;});
     showFrame(false); emit mediaChanged(); emit changed();
@@ -291,14 +306,14 @@ QString Editor::insertSelection(const QVariantList &selection,int frame,int lane
     return inserted;
 }
 bool Editor::insertSource(const QUrl &url,int frame,int lane) {
-    if (!placeSource(url,frame)) return false;
+    if ((!assets.value(url.toLocalFile()).soundOnly && flag(laneKey(lane),"locked")) || !placeSource(url,frame)) return false;
     if (assets[url.toLocalFile()].soundOnly) return true;
     const bool previous=restoring; restoring=true;
     relocateVisual(layers.size()-1,frame,lane); restoring=previous;
     return true;
 }
 bool Editor::placePage(const QUrl &url,int page,int frame,int lane) {
-    if (page<0 || page>=assets.value(url.toLocalFile()).pages.size() || !placeSource(url,frame)) return false;
+    if (flag(laneKey(lane),"locked") || page<0 || page>=assets.value(url.toLocalFile()).pages.size() || !placeSource(url,frame)) return false;
     auto &l=layers.last();
     l.fixedFrame=std::min(page*150,l.length-1);
     l.length=150;
@@ -308,7 +323,7 @@ bool Editor::placePage(const QUrl &url,int page,int frame,int lane) {
     return true;
 }
 void Editor::relocateVisual(int index,int frame,int lane) {
-    if (busy() || index<0 || index>=layers.size()) return;
+    if (busy() || index<0 || index>=layers.size() || flag(laneKey(lane),"locked") || (!restoring && isLocked(layers[index].id))) return;
     frame=std::max(0,frame); checkpoint(); stop();
     const bool previous=restoring; restoring=true;
     auto clip=layers.takeAt(index);
@@ -324,6 +339,7 @@ void Editor::relocateVisual(int index,int frame,int lane) {
     restoring=previous;updateDuration();seek(frame);emit mediaChanged();
 }
 void Editor::rippleRemove(int i) {
+    if (!restoring && i>=0 && (i<layers.size() && flag(laneKey(layers[i].lane),"locked"))) return;
     if (busy() || i<0 || i>=layers.size()) return;
     checkpoint(); restoring=true;
     const auto clip=layers[i]; removeVisual(i);
@@ -346,6 +362,7 @@ void Editor::archiveEffect(int index) {
 }
 
 void Editor::loopAudio(int i,int repeats) {
+    if (!restoring && i>=0 && (i<sounds.size() && flag(sounds[i].id,"locked"))) return;
     if (busy() || i<0 || i>=sounds.size() || repeats<1 || repeats>32) return;
     auto doc=snapshot();
     auto tracks=doc["audio"].toArray(),blocks=doc["effects"].toArray();
@@ -408,6 +425,7 @@ void Editor::pasteClip(int frame) {
     if (!ok) error("Collage impossible.");
 }
 void Editor::previewTransform(int i,double x,double y,int size,int rotation,int crop) {
+    if (!restoring && i>=0 && (i<layers.size() && flag(laneKey(layers[i].lane),"locked"))) return;
     if (busy() || i<0 || i>=layers.size()) return;
     if (playing()) {stop();emit changed();}
     // The preview uses the same compositor, without committing intermediate states.
@@ -421,6 +439,7 @@ void Editor::previewTransform(int i,double x,double y,int size,int rotation,int 
     layer=saved;
 }
 void Editor::transformClip(int i,double x,double y,int size,int rotation,int opacity,int crop) {
+    if (!restoring && i>=0 && (i<layers.size() && flag(laneKey(layers[i].lane),"locked"))) return;
     if (busy() || i<0 || i>=layers.size()) return;
     checkpoint(); auto &l=layers[i];
     l.x=std::clamp(x,0.,1.); l.y=std::clamp(y,0.,1.); l.size=std::clamp(size,10,100);
@@ -428,10 +447,11 @@ void Editor::transformClip(int i,double x,double y,int size,int rotation,int opa
     showFrame(false); emit mediaChanged(); emit changed();
 }
 void Editor::fadeClip(bool visual,int i,int count) {
+    if (!restoring && i>=0 && (visual ? i<layers.size() && flag(laneKey(layers[i].lane),"locked") : i<sounds.size() && flag(sounds[i].id,"locked"))) return;
     if (busy() || i<0 || i>=(visual?layers.size():sounds.size())) return;
     checkpoint();
-    if (visual) layers[i].fade=std::clamp(count,0,layers[i].length/2);
-    else sounds[i].fade=std::clamp(count,0,sounds[i].length/2);
+    if (visual) layers[i].fadeOut=layers[i].fade=std::clamp(count,0,layers[i].length/2);
+    else sounds[i].fadeOut=sounds[i].fade=std::clamp(count,0,sounds[i].length/2);
     showFrame(false);emit changed();
 }
 void Editor::applyTemplate(int type) {
@@ -524,6 +544,7 @@ bool Editor::eraseClips(const QStringList &ids,bool ripple) {
     int found=0;
     for (const auto &l:layers) if (ids.contains(l.id)) ++found;
     for (const auto &s:sounds) if (ids.contains(s.id)) ++found;
+    for (const auto &id:ids) if (isLocked(id)) return false;
     if (found!=ids.size()) return false;
     checkpoint(); stop();
     for (int i=layers.size()-1;i>=0;--i) {
@@ -543,12 +564,14 @@ bool Editor::eraseClips(const QStringList &ids,bool ripple) {
     return true;
 }
 
-void Editor::audioSettings(bool visual,int index,int gain,int fade) {
+void Editor::audioSettings(bool visual,int index,int gain,int fade,int fadeOut) {
+    if (!restoring && index>=0 && (visual ? index<layers.size() && flag(laneKey(layers[index].lane),"locked") : index<sounds.size() && flag(sounds[index].id,"locked"))) return;
     if (busy() || index<0 || index>=(visual?layers.size():sounds.size())) return;
     checkpoint();
     auto apply=[&](auto &clip){
         clip.gain=std::clamp(gain,0,200);
         clip.fade=std::clamp(fade,0,clip.length/2);
+        clip.fadeOut=std::clamp(fadeOut<0?fade:fadeOut,0,clip.length/2);
     };
     if (visual) apply(layers[index]); else apply(sounds[index]);
     showFrame(false); emit mediaChanged(); emit changed();
@@ -615,7 +638,7 @@ bool Editor::relink(const QUrl &url,const QUrl &replacement) {
     if (replacementAsset.audio) prepareWave(next);
     clipboardClip={}; past.clear(); future.clear(); ++revision;
     if (frames) showFrame(false);
-    autosave.start(900);
+    scheduleRecovery();
     emit mediaChanged(); emit changed();
     return true;
 }

@@ -1,8 +1,8 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 New-Item .deps,.deps/notices -Force -ItemType Directory | Out-Null
 function Fetch($url,$file){
-    curl.exe --fail --silent --show-error --location --retry 2 -o $file $url
+    curl.exe --ca-native --fail --silent --show-error --location --retry 2 -o $file $url
     if($LASTEXITCODE){throw "Téléchargement impossible : $url"}
 }
 if(!(Test-Path .deps/mlt/CMakeLists.txt)){
@@ -22,22 +22,18 @@ foreach($p in 'libiconv-1.19.1-1','dlfcn-1.4.2-1','winpthreads-14.0.0.r98.g19f51
     tar -xf ".deps/$file" -C .deps
     if($LASTEXITCODE){throw "Extraction $p"}
 }
-if(!(Test-Path .deps/qt/6.8.3/mingw_64/bin/Qt6Quick.dll)){
+if (!(Test-Path .deps/venv/Scripts/python.exe)) {
     python -m venv .deps/venv
-    & .deps/venv/Scripts/python -m pip install aqtinstall==3.3.0
-    if($LASTEXITCODE){throw 'Installation aqt'}
-    & .deps/venv/Scripts/aqt install-qt windows desktop 6.8.3 win64_mingw -O .deps/qt --archives qtbase qtdeclarative qtsvg
-    if($LASTEXITCODE){throw 'Installation Qt'}
+    if ($LASTEXITCODE) {throw 'Création environnement Python'}
 }
 foreach($name in 'LGPL-3.0-only','GPL-3.0-only','LGPL-2.1-only','GCC-exception-3.1','BSD-3-Clause','Apache-2.0'){
     Fetch "https://raw.githubusercontent.com/spdx/license-list-data/main/text/$name.txt" ".deps/notices/$name.txt"
 }
-if(!(Test-Path .deps/qt/Tools/mingw1310_64/bin/g++.exe)){
-    & .deps/venv/Scripts/aqt install-tool windows desktop tools_mingw1310 -O .deps/qt
-    if($LASTEXITCODE){throw 'Kit compilateur Qt'}
-}
+Fetch https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.2/LICENSE .deps/notices/whisper.cpp-LICENSE.txt
+Fetch https://raw.githubusercontent.com/openai/whisper/main/LICENSE .deps/notices/whisper-LICENSE.txt
+Fetch https://raw.githubusercontent.com/xuebinqin/U-2-Net/master/LICENSE .deps/notices/U-2-Net-LICENSE.txt
+Fetch https://raw.githubusercontent.com/danielgatis/rembg/main/LICENSE.txt .deps/notices/rembg-LICENSE.txt
 Fetch https://raw.githubusercontent.com/cisco/openh264/master/LICENSE .deps/notices/OpenH264-LICENSE.txt
 Fetch https://raw.githubusercontent.com/qt/qtbase/v6.8.3/LICENSES/Qt-GPL-exception-1.0.txt .deps/notices/Qt-GPL-exceptions.txt
-if (!(Test-Path .deps/venv/Scripts/python.exe)) { python -m venv .deps/venv }
-& .deps/venv/Scripts/python.exe -m pip install pypdfium2==5.15.2 pillow-heif==1.9.0 pywin32 rawpy==0.28.0 onnxruntime==1.32.0 opencv-python-headless==4.13.0.92
+& .deps/venv/Scripts/python.exe -m pip install --use-feature=truststore pypdfium2==5.15.2 pillow-heif==1.9.0 pywin32 rawpy==0.28.0 onnxruntime==1.32.0 opencv-python-headless==4.13.0.92
 if ($LASTEXITCODE) {throw 'Installation des lecteurs PDF et photo'}

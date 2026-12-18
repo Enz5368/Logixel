@@ -2,7 +2,7 @@
 
 ## Paquet de développement 0.1
 
-Le paquet Windows x64 inclut les DLL de Qt 6.8.3 (Qt Base, Declarative, SVG), le runtime MinGW 13.1.0 du kit Qt, MLT 7.42.0 (API C, core et avformat), libiconv 1.19.1, dlfcn-win32 1.4.2 et les bibliothèques FFmpeg n8.1.4-18-g22b33bc196. Les paramètres du moteur figurent dans `scripts/build-mlt.ps1`. Les fichiers SPDX de Qt et les options FFmpeg sont copiés sous `licenses/` avec les notices. Le script de bootstrap référence le build daté du 13 décembre 2026. L’archive de développement téléchargée sous le nom latest avait pour SHA-256 `0406b07d83ae5c9450d2ee13251467359c23a0875b79b11cd112c7d318ebcd51`.
+Le paquet Windows x64 inclut les DLL de Qt 6.12.1 (Qt Base, Declarative, SVG), le runtime MinGW 16.2.0 de MSYS2 UCRT64, MLT 7.42.0 (API C, core et avformat), libiconv 1.19.1, dlfcn-win32 1.4.2 et les bibliothèques FFmpeg n8.1.4-18-g22b33bc196. Les paramètres du moteur figurent dans `scripts/build-mlt.ps1`. Les fichiers SPDX de Qt et les options FFmpeg sont copiés sous `licenses/` avec les notices. Le script de bootstrap référence le build daté du 13 décembre 2026. Le SHA-256 attendu figure dans bootstrap.ps1. Les avis des bibliothèques Python, de Whisper, de whisper.cpp, de rembg et du dépôt U-2-Net accompagnent le paquet. Vérifier séparément la provenance et les droits des sons et des poids des modèles.
 
 Le build FFmpeg active la version 3 de la LGPL et OpenH264. La commande d’export utilise le codeur logiciel libopenh264, puis AAC s’il existe une piste son. Le paquet n’active ni --enable-gpl ni --enable-nonfree. Préparer les sources correspondantes des composants et vérifier les notices de toutes les dépendances transitives et les conditions applicables aux codecs avant diffusion publique.
 
