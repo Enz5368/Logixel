@@ -38,6 +38,32 @@ static QImage readLayer(mlt_producer reader,mlt_profile profile,int frameNumber)
 }
 Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
     connect(this,&Editor::mediaChanged,this,[this]{
+        if (restoring) return;
+        if (masking()) {
+            for (const auto &fx:effects) for (const auto &layer:layers)
+                if (maskPath(layer,fx.toMap())==currentMask) return;
+            currentMask.clear();
+            maskJob.kill();
+        } else ensureMasks();
+    },Qt::QueuedConnection);
+    connect(&maskJob,&QProcess::errorOccurred,this,[this](QProcess::ProcessError e){
+        if (e==QProcess::FailedToStart) error("Moteur de détourage introuvable.");
+    });
+    connect(&maskJob,&QProcess::finished,this,[this](int code,QProcess::ExitStatus state){
+        if (currentMask.isEmpty()) {
+            if (ensureMasks()) {message="Détourage annulé.";emit changed();}
+            return;
+        }
+        int count=QDir(currentMask).entryList({"*.png"},QDir::Files).size();
+        if (code || state!=QProcess::NormalExit || !count) {
+            error("Détourage interrompu. "+QString::fromUtf8(maskJob.readAllStandardError()).right(200));
+            return;
+        }
+        masksReady[currentMask]=count;
+        if (frames && !playing()) showFrame(false);
+        if (ensureMasks()) {message="Détourage prêt."; emit changed();}
+    });
+    connect(this,&Editor::mediaChanged,this,[this]{
         references.clear();
         for (const auto &clip:layers) ++references[clip.original];
         for (const auto &clip:sounds) ++references[clip.path];
@@ -175,7 +201,7 @@ Editor::Editor(QQuickItem *parent) : QQuickPaintedItem(parent) {
 }
 Editor::~Editor() {
     stop();
-    for (auto job:{&analysis,&hover}) {
+    for (auto job:{&analysis,&hover,&maskJob}) {
         job->disconnect(this);
         if (job->state()!=QProcess::NotRunning) {job->kill();job->waitForFinished();}
     }
@@ -700,6 +726,7 @@ bool Editor::showFrame(bool sound) {
                     if (!image.isNull()) pausedFrames.insert(key,new QImage(image),int(image.sizeInBytes()/1024)+1);
                 }
             }
+            applyVisual(image,l);
             int dx=image.width()*l.crop/200,dy=image.height()*l.crop/200;
             QRect sourceRect=image.rect().adjusted(dx,dy,-dx,-dy);
             QSize targetSize=sourceRect.size().scaled(picture.size()* (l.size/100.0),Qt::KeepAspectRatio);
@@ -746,6 +773,7 @@ void Editor::sendAudio(mlt_frame frame) {
     };
     for (const auto &s : sounds) mixReader(s.reader,s.length,s.offset,s.in,qRound(s.gain*envelope(pos-s.offset,s.length,s.fade)));
     for (const auto &l : layers) if (l.audio) mixReader(l.reader,l.length,l.offset,l.in,qRound(l.gain*envelope(pos-l.offset,l.length,l.fade)));
+    applySound(mix);
     auto &chunk=packets.emplace_back();
     chunk.bytes.resize(6400);
     auto output=reinterpret_cast<qint16*>(chunk.bytes.data());
@@ -831,6 +859,7 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
     target=destination.toLocalFile();
     const bool gif=target.endsWith(".gif",Qt::CaseInsensitive);
     const bool wav=target.endsWith(".wav",Qt::CaseInsensitive);
+    if (!wav && !ensureMasks()) {error("Attendez la fin du détourage avant l’export.");return false;}
     if(!gif && !wav && !target.endsWith(".mp4",Qt::CaseInsensitive)) target+=".mp4";
     if (width<0 || height<0 || width>4096 || height>4096 || width%2 || height%2 || fps<1 || fps>60 || mbps<1 || mbps>100) {
         error("Dimensions, cadence ou débit incorrects."); return false;
@@ -903,6 +932,8 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
         const QString layerScale=QString("scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1")
             .arg(std::max(2,2*(w*l.size/200))).arg(std::max(2,2*(h*l.size/200)));
         QString geometry=colour(hdrLayer);
+        const auto fx=wav?QString():videoEffects(l,std::max(start,l.offset),duration,args,filters,inputIndex);
+        if (!fx.isEmpty()) geometry+=QString("tpad=stop_mode=clone:stop=%1,trim=end_frame=%1,").arg(duration)+fx;
         if (l.crop) geometry+=QString("crop=iw*%1:ih*%1,").arg(1.-l.crop/100.);
         geometry+=layerScale;
         if (l.rotation || l.opacity!=100) {
@@ -937,7 +968,7 @@ bool Editor::render(const QUrl &destination,bool full,int width,int height,int f
         composite="out";
     }
     if (!gif && !inputs.isEmpty()) {
-        filters << audioFilters << "["+inputs.join("][")+"]amix=inputs="+QString::number(inputs.size())+":normalize=0,apad[mix]";
+        filters << audioFilters << "["+inputs.join("][")+"]amix=inputs="+QString::number(inputs.size())+":normalize=0,apad"+soundEffects(start)+"[mix]";
     } else if (wav) {temporary.clear(); error("La sélection ne contient aucun son."); return false;}
     args << "-filter_complex" << filters.join(';');
     if (!wav) args << "-map" << "["+composite+"]" << "-r" << QString::number(fps);

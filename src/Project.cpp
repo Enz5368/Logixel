@@ -23,7 +23,7 @@ QJsonObject Editor::snapshot() const {
     for (const auto &s : sounds)
         audio.append(QJsonObject{{"id",s.id},{"source",s.path},{"at",s.offset},{"in",s.in},{"length",s.length},{"gain",s.gain},{"fade",s.fade}});
     return {{"version",1},{"sources",sources},{"visual",clips},{"audio",audio},
-            {"captions",QJsonArray::fromVariantList(captions)},{"cursor",pos},{"first",start},{"limit",end}};
+            {"effects",QJsonArray::fromVariantList(effects)},{"captions",QJsonArray::fromVariantList(captions)},{"cursor",pos},{"first",start},{"limit",end}};
 }
 
 QUrl Editor::recoveryFolder() const {
@@ -120,6 +120,11 @@ bool Editor::restore(const QJsonObject &state) {
     for (const auto &l:layers) {mlt_producer_close(l.reader); mlt_profile_close(l.profile);}
     for (const auto &s:sounds) mlt_producer_close(s.reader);
     layers.clear(); sounds.clear(); frames=pos=start=end=selected=0;
+    effects.clear();
+    for (const auto &v:state["effects"].toArray()) {
+        auto m=v.toObject();
+        editEffect(-1,m["type"].toString(),m["at"].toInt(),m["length"].toInt(),m["lane"].toInt(),m["amount"].toInt());
+    }
     captions=state["captions"].toArray().toVariantList();
     if (!captions.isEmpty() && !ensureCanvas()) return false;
     boundaries={0}; ranges={{0,0}};

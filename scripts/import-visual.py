@@ -137,12 +137,37 @@ def convert(source, output, ffmpeg):
                 raise RuntimeError("Encodage des pages impossible.")
 
 
-def cutout(source, output, ffmpeg, model, width, height):
+def segmenter(model):
     import numpy as np
     import onnxruntime as ort
     options = ort.SessionOptions()
     options.intra_op_num_threads = 4
     session = ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
+    def predict(image):
+        sample = np.asarray(image.resize((320, 320), Image.Resampling.BILINEAR), dtype=np.float32)
+        sample /= max(1.0, float(sample.max()))
+        sample = (sample - np.array([.485,.456,.406], dtype=np.float32)) / np.array([.229,.224,.225], dtype=np.float32)
+        mask = session.run(None, {session.get_inputs()[0].name:sample.transpose(2,0,1)[None]})[0].squeeze()
+        mask = (mask-mask.min()) / max(1e-6,float(np.ptp(mask)))
+        return Image.fromarray((mask*255).astype("uint8"))
+    return predict
+
+
+def masks(source, folder, ffmpeg, model, start, count):
+    predict = segmenter(model)
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-ss", start, "-i", source,
+           "-vf", "fps=30,scale=320:320", "-frames:v", count, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as decoder:
+        total = 0
+        while data := decoder.stdout.read(320*320*3):
+            predict(Image.frombytes("RGB", (320,320), data)).save(Path(folder) / f"{total}.png")
+            total += 1
+        if decoder.wait() or not total:
+            raise RuntimeError("Décodage impossible")
+
+
+def cutout(source, output, ffmpeg, model, width, height):
+    predict = segmenter(model)
     size = int(width), int(height)
     w, h = size
     read = [ffmpeg, "-nostdin", "-v", "error", "-i", source, "-map", "0:v:0",
@@ -154,12 +179,7 @@ def cutout(source, output, ffmpeg, model, width, height):
         try:
             while data := decoder.stdout.read(w*h*3):
                 image = Image.frombytes("RGB", size, data)
-                sample = np.asarray(image.resize((320, 320), Image.Resampling.BILINEAR), dtype=np.float32)
-                sample /= max(1.0, float(sample.max()))
-                sample = (sample - np.array([.485,.456,.406], dtype=np.float32)) / np.array([.229,.224,.225], dtype=np.float32)
-                mask = session.run(None, {session.get_inputs()[0].name:sample.transpose(2,0,1)[None]})[0].squeeze()
-                mask = (mask-mask.min()) / max(1e-6,float(np.ptp(mask)))
-                image.putalpha(Image.fromarray((mask*255).astype("uint8")).resize(size, Image.Resampling.BILINEAR))
+                image.putalpha(predict(image).resize(size, Image.Resampling.BILINEAR))
                 encoder.stdin.write(image.tobytes())
         finally:
             decoder.stdout.close()
@@ -196,6 +216,8 @@ def animate(source, output):
 if __name__ == "__main__":
     if sys.argv[1] == "--motion":
         extract_motion(Path(sys.argv[2]), *sys.argv[3:])
+    elif sys.argv[1] == "--masks":
+        masks(*sys.argv[2:])
     elif sys.argv[1] == "--cutout":
         cutout(*sys.argv[2:])
     elif sys.argv[1] == "--animate":

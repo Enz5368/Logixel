@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <QQuickPaintedItem>
 #include <QImage>
 #include <QCache>
@@ -41,6 +42,8 @@ class Editor : public QQuickPaintedItem {
     Q_PROPERTY(QVariantList audioTracks READ audioTracks NOTIFY mediaChanged)
     Q_PROPERTY(QVariantList visualTracks READ visualTracks NOTIFY mediaChanged)
     Q_PROPERTY(QVariantList library MEMBER library NOTIFY libraryChanged)
+    Q_PROPERTY(QVariantList effects READ effectList NOTIFY mediaChanged)
+    Q_PROPERTY(bool masking READ masking NOTIFY changed)
     Q_PROPERTY(QVariantList captions MEMBER captions NOTIFY mediaChanged)
     Q_PROPERTY(QUrl thumbnail MEMBER thumbnail NOTIFY mediaChanged)
     Q_PROPERTY(QUrl linkedWave READ linkedWave NOTIFY mediaChanged)
@@ -48,6 +51,10 @@ public:
     explicit Editor(QQuickItem *parent=nullptr);
     ~Editor() override;
     void paint(QPainter *painter) override;
+    QVariantList effectList() const { return effects; }
+    bool masking() const { return maskJob.state()!=QProcess::NotRunning; }
+    Q_INVOKABLE void splitEffect(int index,int frame);
+    Q_INVOKABLE void editEffect(int index,QString type,int at,int length,int lane,int amount);
     int count() const { return frames; }
     QImage currentFrame() const { return picture; }
     bool playing() const { return timer.isActive(); }
@@ -164,7 +171,18 @@ private:
     QVariantList library,publishedLibrary;
     QHash<QString,int> references;
     QHash<QString,QVariant> removedMedia;
-    QVariantList captions;
+    QVariantList captions, effects;
+    QProcess maskJob;
+    QHash<QString,int> masksReady;
+    QString currentMask;
+    bool ensureMasks();
+    QString maskPath(const Layer&,const QVariantMap&) const;
+    void applyVisual(QImage&,const Layer&) const;
+    QHash<int,std::array<double,2>> toneState;
+    int lastSoundFrame=-1,lastSoundRevision=-1;
+    void applySound(std::array<int,3200>&);
+    QString videoEffects(const Layer&,int,int,QStringList&,QStringList&,int&) const;
+    QString soundEffects(int) const;
     QHash<QString,QImage> captionImages;
     QString captionFile(const QVariantMap &caption);
     bool ensureCanvas();

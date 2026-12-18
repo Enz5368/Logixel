@@ -325,6 +325,66 @@ int main(int argc,char **argv) {
             if (first==editor->currentFrame()) return 43;
             QObject::connect(editor,&Editor::rendered,&app,[&app](bool ok){app.exit(ok?0:44);});
             if (!editor->render(QUrl::fromLocalFile(args[3]),true,640,360)) return 45;
+        } else if (args.size()==4 && args[1]=="--test-effects") {
+            auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor=window->findChild<Editor*>("editor");
+            const auto url=QUrl::fromLocalFile(args[2]);
+            QEventLoop prepared;
+            QObject::connect(editor,&Editor::prepared,&prepared,[&](bool ok){prepared.exit(ok?0:1);});
+            if (!editor->importSource(url) || (editor->preparing() && prepared.exec()) || !editor->insertSource(url,0,0)) return 140;
+            QTest::qWait(300);
+            clickItem(window,window->findChild<QQuickItem*>("effectsTab"),.5,false);
+            QTest::qWait(200);
+            auto *rows=window->findChild<QQuickItem*>("visualRows");
+            std::function<QQuickItem*(QQuickItem*)> findTile=[&](QQuickItem *item)->QQuickItem* {
+                if (item->objectName()=="fx-blur") return item;
+                for (auto *child:item->childItems()) if (auto *found=findTile(child)) return found;
+                return nullptr;
+            };
+            auto *tile=findTile(window->contentItem());
+            if (!tile) return 141;
+            auto drag=[&](QPoint a,QPoint b){
+                QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,a);
+                QTest::mouseMove(window,b,50);
+                QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,b);
+                QTest::qWait(150);
+            };
+            drag(tile->mapToScene({20,15}).toPoint(),rows->mapToScene({2,10}).toPoint());
+            if (editor->effectList().size()!=1) return 142;
+            auto *fx=window->findChild<QQuickItem*>("effectRows");
+            const int edge=qRound(fx->width()*editor->count()/900.)-3;
+            drag(fx->mapToScene({double(edge),12}).toPoint(),fx->mapToScene({double(edge-30),12}).toPoint());
+            if (editor->effectList().first().toMap()["length"].toInt()>editor->count()-10) return 149;
+            drag(fx->mapToScene({30,12}).toPoint(),fx->mapToScene({40,12}).toPoint());
+            if (editor->effectList().first().toMap()["at"].toInt()<5) return 143;
+            editor->editEffect(0,"blur",0,10,0,60);
+            editor->editEffect(-1,"mono",10,10,0,100);
+            editor->editEffect(-1,"mirror",20,10,0,100);
+            editor->editEffect(-1,"negative",30,10,0,100);
+            editor->editEffect(-1,"green",40,10,0,55);
+            editor->editEffect(-1,"mute",30,30,0,100);
+            editor->editEffect(-1,"monoAudio",0,12,0,100);
+            editor->editEffect(-1,"left",12,12,0,60);
+            editor->undoEdit(false);
+            if (editor->effectList().size()!=7) return 144;
+            editor->undoEdit(true);
+            editor->editEffect(-1,"lowpass",0,10,0,100);
+            editor->editEffect(-1,"highpass",12,10,0,100);
+            editor->splitEffect(0,5);
+            if (editor->effectList().size()!=11) return 150;
+            editor->editEffect(-1,"cutout",50,6,0,100);
+            QTest::qWait(200);
+            if (!QTest::qWaitFor([&]{return !editor->masking();},30000)) return 145;
+            qInfo()<<editor->property("status");
+            editor->seek(52);
+            if (editor->currentFrame().isNull()) return 146;
+            QTemporaryDir folder;
+            const auto project=folder.filePath("test.logixel");
+            Editor copy;
+            if (!folder.isValid() || !editor->saveProject(QUrl::fromLocalFile(project),true) ||
+                !copy.loadProject(project) || copy.effectList()!=editor->effectList()) return 151;
+            QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){if(!ok) qWarning()<<editor->property("status");app.exit(ok?0:147);});
+            if (!editor->render(QUrl::fromLocalFile(args[3]),true,640,360)) return 148;
         } else if (args.size()==4 && (args[1]=="--test-4k" || args[1]=="--test-hdr")) {
             auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
             auto url=QUrl::fromLocalFile(args[2]);

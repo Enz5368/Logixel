@@ -5,7 +5,7 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 6.8 REQUIRED COMPONENTS Quick Qml)
 find_path(MLT_INCLUDE framework/mlt.h PATH_SUFFIXES include/mlt-7 REQUIRED)
 find_library(MLT_LIB NAMES mlt-7 REQUIRED)
-qt_add_executable(Logixel WIN32 src/main.cpp src/Editor.cpp src/Editor.h src/Project.cpp)
+qt_add_executable(Logixel WIN32 src/main.cpp src/Editor.cpp src/Editor.h src/Project.cpp src/Effects.cpp)
 # windeployqt scans ui/ during packaging. Avoid traversing the bundled SDK tree.
 qt_policy(SET QTP0004 NEW)
 qt_add_qml_module(Logixel

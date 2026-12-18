@@ -93,7 +93,8 @@ ApplicationWindow {
         Keys.onPressed:e=>{
             if (e.key===Qt.Key_Delete) {
                 e.accepted=true
-                if (!e.isAutoRepeat) win.deleteClips(win.clipSelection,false,false,true)
+                if (!e.isAutoRepeat && win.selectedFx>=0) win.removeFx(win.selectedFx,true)
+                else if (!e.isAutoRepeat) win.deleteClips(win.clipSelection,false,false,true)
             }
         }
         Keys.onReleased:e=>{if(e.key===Qt.Key_Delete && !e.isAutoRepeat && guard.keyboard) guard.close()}
@@ -138,6 +139,35 @@ ApplicationWindow {
     function assetKey(a) { return a.url.toString()+"#"+(a.page??"all") }
     function rank(a) { return chosen.findIndex(m=>assetKey(m)===assetKey(a)) }
     property int activeLane:0
+    property int selectedFx:-1
+    function removeFx(i,key=false) {
+        guard.request("Supprimer cet effet ?","clip",()=>{
+            ed.editEffect(i,"",0,0,0,0)
+            notify("Effet supprimé",true)
+        },key)
+    }
+    property bool fxPanel:false
+    property int fxDrop:-1
+    readonly property var presets:[
+        ["blur","Flou",60],["cutout","Détourage IA",100],["green","Fond vert",55],
+        ["mono","Noir et blanc",100],["mirror","Miroir",100],["negative","Négatif",100],
+        ["quiet","Atténuer",65],["boost","Amplifier",50],["mute","Silence",100],
+        ["highpass","Coupe-bas · 120 Hz",100],["lowpass","Son étouffé",100],
+        ["monoAudio","Mono",100],["left","Vers la gauche",100],["right","Vers la droite",100]
+    ]
+    function fxName(type) { return presets.find(p=>p[0]===type)?.[1] || type }
+    function audioFx(type) { return presets.slice(6).some(p=>p[0]===type) }
+    function placeFx(preset,at,lane) {
+        const audio=audioFx(preset[0])
+        const clips=ed.visualTracks.filter(c=>at>=c.offset && at<c.offset+c.frames)
+        const target=clips.find(c=>c.lane===lane) || clips[clips.length-1]
+        if (!audio && !target) {notify("Dépose l’effet sur une image ou une vidéo.",false);return}
+        if (at>=ed.count) {notify("Place l’effet dans le montage.",false);return}
+        showTimeline()
+        ed.editEffect(-1,preset[0],at,Math.min(150,(audio?ed.count:target.offset+target.frames)-at),audio?0:target.lane,preset[2])
+        ed.seek(at)
+        Qt.callLater(()=>fxRows.positionViewAtEnd())
+    }
     property int hoverLane:0
     property real dragY:0
     property bool bypass:false
@@ -267,6 +297,7 @@ ApplicationWindow {
     Connections {
         target:ed
         function onMediaChanged() {
+            win.selectedFx=-1
             win.clipsChanged()
             if (Object.keys(win.previousOffsets).length) resetAnimation.restart()
             if (win.clipSelection.length) {
@@ -487,6 +518,7 @@ ApplicationWindow {
                     property bool moved: false
                     cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     onPressed: mouse => {
+                        win.selectedFx=-1
                         timelineFocus.forceActiveFocus()
                         win.showTimeline()
                         const id=modelData.id
@@ -779,6 +811,7 @@ ApplicationWindow {
             Txt {text: "Logixel"; font.family: "Georgia"; font.pixelSize: 25}
             Rectangle {Layout.leftMargin: 7; width: 1; height: 22; color: "#545454"}
             Txt {text: "Montage"; color: win.soft}
+            Action {text:win.fxPanel?"Médias":"Effets";objectName:"effectsTab";accent:win.fxPanel;onClicked:win.fxPanel=!win.fxPanel}
             Action {text:"Texte";enabled:!ed.busy;onClicked:captionDialog.open()}
             Action {text:ed.recording?"Arrêter la capture":"Capturer";enabled:!ed.busy||ed.recording;onClicked:ed.recording?ed.finishRecording():captureDialog.open()}
             Action {text:"Projet"; onClicked:projectMenu.popup()
@@ -797,7 +830,7 @@ ApplicationWindow {
                 }
             }
             Item {Layout.fillWidth: true}
-            Action {text: win.importing?"Annuler l’import":exportPanel.rendering?"Voir l’export":ed.busy?"Arrêter…":"Exporter le montage"; accent: true; enabled: ed.count>0 || ed.busy; onClicked: { if (win.importing) win.cancelImport(0); else if (exportPanel.rendering) exportPanel.open(); else if (ed.busy) guard.request("Arrêter le traitement ?","cancel",()=>ed.cancel()); else { win.exportFull=true; save.open() } }}
+            Action {text: ed.masking && !ed.busy?"Détourage…":win.importing?"Annuler l’import":exportPanel.rendering?"Voir l’export":ed.busy?"Arrêter…":"Exporter le montage"; accent: true; enabled: (ed.count>0 && !ed.masking) || ed.busy; onClicked: { if (win.importing) win.cancelImport(0); else if (exportPanel.rendering) exportPanel.open(); else if (ed.busy) guard.request("Arrêter le traitement ?","cancel",()=>ed.cancel()); else { win.exportFull=true; save.open() } }}
         }
         RowLayout {
             id: upperPanels
@@ -805,7 +838,53 @@ ApplicationWindow {
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 8
             Layout.minimumHeight: 210
             Card {visible:!win.immersive; Layout.preferredWidth: Math.max(192,Math.min(244,win.width*0.19)); Layout.fillHeight: true
-                ColumnLayout {anchors.fill: parent; anchors.margins: 10; spacing: 5
+                ColumnLayout {
+                    visible:win.fxPanel
+                    anchors.fill:parent;anchors.margins:10;spacing:6
+                    RowLayout {
+                        Cap {text:"Effets";Layout.fillWidth:true}
+                        Button {text:"Médias";onClicked:win.fxPanel=false}
+                    }
+                    Txt {text:"Glisser sur le montage ou + à la tête de lecture";color:win.soft;Layout.fillWidth:true;wrapMode:Text.WordWrap}
+                    ListView {
+                        clip:true;Layout.fillWidth:true;Layout.fillHeight:true
+                        model:win.presets;spacing:4
+                        ScrollBar.vertical:ScrollBar {}
+                        delegate:Column {
+                            required property var modelData
+                            required property int index
+                            width:ListView.view.width-9
+                            Cap {visible:index===0 || index===6;height:26;text:index===0?"PHOTO ET VIDÉO":"AUDIO · MIX COMPLET"}
+                            Rectangle {
+                                width:parent.width;height:38;radius:5
+                                color:fxDrag.containsMouse?"#39363a":"#262629"
+                                Txt {anchors.left:parent.left;anchors.leftMargin:9;anchors.verticalCenter:parent.verticalCenter;text:modelData[1]}
+                                MouseArea {
+                                    id:fxDrag
+                                    objectName:"fx-"+modelData[0]
+                                    anchors.fill:parent;anchors.rightMargin:34
+                                    enabled:!ed.busy;hoverEnabled:true;preventStealing:true
+                                    cursorShape:pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor
+                                    function destination(m) {
+                                        const p=mapToItem(workspace,m.x,m.y), r=mapToItem(ruler,m.x,m.y)
+                                        return p.y>=0 && p.y<workspace.height && r.x>=0 && r.x<=ruler.width
+                                            ? win.snapped(win.viewStart+r.x*win.span/ruler.width,m.modifiers,0):-1
+                                    }
+                                    onPositionChanged:m=>{if(pressed) win.fxDrop=destination(m)}
+                                    onCanceled:win.fxDrop=-1
+                                    onReleased:m=>{
+                                        const at=destination(m)
+                                        win.fxDrop=-1
+                                        if (at>=0) win.placeFx(modelData,at,visualRows.laneAt(this,m.x,m.y))
+                                    }
+                                }
+                                Button {anchors.right:parent.right;width:34;height:38;text:"+";enabled:!ed.busy
+                                    onClicked:win.placeFx(modelData,ed.cursor,win.activeLane)}
+                            }
+                        }
+                    }
+                }
+                ColumnLayout {visible:!win.fxPanel;anchors.fill: parent; anchors.margins: 10; spacing: 5
                     RowLayout {
                         Cap {text:"Médias";Layout.fillWidth:true}
                         Button {text:"Trier / filtrer";implicitHeight:26;onClicked:sortMenu.open()
@@ -1168,8 +1247,8 @@ ApplicationWindow {
             objectName: "workspace"
             visible: !win.immersive
             Layout.fillWidth: true
-            readonly property int autoHeight: (ed.baseFrames || !ed.count ? 208 : 148) + audioRows.visibleHeight + visualRows.visibleHeight
-            readonly property int minPanel: 155 + (visualRows.count ? 37 : 0) + (audioRows.count ? 37 : 0)
+            readonly property int autoHeight: (ed.baseFrames || !ed.count ? 208 : 148) + audioRows.visibleHeight + visualRows.visibleHeight + Math.min(3,ed.effects.length)*32
+            readonly property int minPanel: 155 + (ed.effects.length?37:0) + (visualRows.count ? 37 : 0) + (audioRows.count ? 37 : 0)
                                             + (ed.baseFrames ? 30 : 0) + (ed.linkedAudio ? 35 : 0)
             readonly property int maxPanel: parent.height - headerRow.height - statusLine.height - 3*parent.spacing - upperPanels.Layout.minimumHeight
             function bounded(h) { return Math.min(maxPanel,Math.max(minPanel,Math.round(h))) }
@@ -1210,6 +1289,12 @@ ApplicationWindow {
                     color: divider.pressed || divider.containsMouse ? win.mint : "#68686e"
                 }
             }
+            Rectangle {
+                visible:win.fxDrop>=0;z:6;color:win.mint;width:2
+                x:14+(win.fxDrop-win.viewStart)*ruler.width/win.span
+                y:48;height:parent.height-72
+                Label {text:win.tc(Math.max(0,win.fxDrop));color:"#101011";padding:4;background:Rectangle{color:win.mint}}
+            }
             WheelHandler {
                 acceptedModifiers:Qt.ControlModifier
                 onWheel:event=>win.changeZoom(event.angleDelta.y>0?1.25:0.8,Math.min(1,Math.max(0,(point.position.x-14)/ruler.width)))
@@ -1234,6 +1319,7 @@ ApplicationWindow {
             }
             ColumnLayout {anchors.fill: parent; anchors.margins: 14; spacing: 7
                 RowLayout {Layout.fillWidth: true; Cap {text:win.hoverFrame>=0 ? "Piste "+win.hoverLane+" · "+win.tc(win.hoverFrame) : "Montage"} Item {Layout.fillWidth:true}
+                    Action {text:"Supprimer l’effet…";visible:win.selectedFx>=0;onClicked:win.removeFx(win.selectedFx)}
                     Action {objectName:"deleteSelection";text:win.width<1024?"Suppr":"Supprimer…";visible:win.clipSelection.length>0;enabled:!ed.busy;onClicked:win.deleteClips(win.clipSelection)}
                     Action {text:"−";implicitWidth:32;onClicked:win.changeZoom(0.5)}
                     Action {text:"+";implicitWidth:32;onClicked:win.changeZoom(2)}
@@ -1294,6 +1380,99 @@ ApplicationWindow {
                     Layout.fillWidth:true; visible:win.zoom>1; orientation:Qt.Horizontal
                     size:1/win.zoom; position:win.viewStart/Math.max(1,win.extent);policy:ScrollBar.AlwaysOn
                     onPositionChanged:if(pressed) win.viewStart=Math.round(position*win.extent)
+                }
+                ListView {
+                    id:fxRows
+                    objectName:"effectRows"
+                    model:ed.effects
+                    visible:count>0;clip:true
+                    Layout.fillWidth:true;Layout.fillHeight:true
+                    Layout.minimumHeight:30
+                    Layout.preferredHeight:Math.min(count,3)*32;Layout.maximumHeight:Math.min(count,6)*32
+                    ScrollBar.vertical:ScrollBar {}
+                    delegate:Item {
+                        required property var modelData
+                        required property int index
+                        id:fxRow
+                        width:fxRows.width;height:32
+                        readonly property var fx:modelData
+                        Rectangle {
+                            id:block
+                            x:(move.at-win.viewStart)*fxRow.width/win.span
+                            width:Math.max(6,move.len*fxRow.width/win.span)
+                            height:29;radius:4;clip:true
+                            color:win.audioFx(fxRow.fx.type)?"#21554f":"#574366"
+                            border.color:win.selectedFx===fxRow.index || move.containsMouse?win.mint:"transparent"
+                            Txt {anchors.fill:parent;anchors.leftMargin:10;verticalAlignment:Text.AlignVCenter
+                                text:"Fx · "+win.fxName(fxRow.fx.type)+(win.audioFx(fxRow.fx.type)?" · Mix":" · Piste "+fxRow.fx.lane)}
+                            MouseArea {
+                                id:move
+                                anchors.fill:parent;hoverEnabled:true;preventStealing:true
+                                acceptedButtons:Qt.LeftButton|Qt.RightButton
+                                enabled:!ed.busy
+                                property int at:fxRow.fx.at
+                                property int len:fxRow.fx.length
+                                property real origin
+                                property int mode:0
+                                property bool moved:false
+                                function edge(x) {const w=Math.min(9,width/4);return x<w?-1:x>width-w?1:0}
+                                cursorShape:edge(mouseX)?Qt.SizeHorCursor:Qt.OpenHandCursor
+                                onPressed:m=>{
+                                    win.clipSelection=[]
+                                    win.activeId=""
+                                    win.selectedFx=fxRow.index
+                                    timelineFocus.forceActiveFocus()
+                                    origin=mapToItem(fxRow,m.x,0).x;mode=edge(m.x);moved=false
+                                    if (m.button===Qt.RightButton) fxMenu.popup()
+                                }
+                                onPositionChanged:m=>{
+                                    if (!(pressedButtons & Qt.LeftButton)) return
+                                    const delta=mapToItem(fxRow,m.x,0).x-origin
+                                    if (!moved && Math.abs(delta)<3) return
+                                    moved=true
+                                    const f=fxRow.fx, end=f.at+f.length
+                                    const dest=win.snapped((mode===1?end:f.at)+delta*win.span/fxRow.width,m.modifiers,mode?0:f.length)
+                                    if (mode===1) len=Math.max(1,Math.min(ed.count,dest)-at)
+                                    else if (mode===-1) {at=Math.min(end-1,dest);len=end-at}
+                                    else at=Math.max(0,Math.min(ed.count-1,dest))
+                                }
+                                onCanceled:{at=fxRow.fx.at;len=fxRow.fx.length}
+                                onReleased:m=>{
+                                    if (m.button!==Qt.LeftButton) return
+                                    const f=fxRow.fx
+                                    if (!moved) {win.showTimeline();ed.seek(Math.round(win.viewStart+mapToItem(fxRow,m.x,0).x*win.span/fxRow.width));return}
+                                    let lane=f.lane
+                                    const y=mapToItem(visualRows,m.x,m.y).y
+                                    if (!mode && !win.audioFx(f.type) && y>=0 && y<visualRows.height) lane=visualRows.laneAt(this,m.x,m.y)
+                                    if (at!==f.at || len!==f.length || lane!==f.lane)
+                                        ed.editEffect(fxRow.index,f.type,at,len,lane,f.amount)
+                                }
+                                onDoubleClicked:m=>{
+                                    if (m.button===Qt.LeftButton) ed.splitEffect(fxRow.index,Math.round(win.viewStart+mapToItem(fxRow,m.x,0).x*win.span/fxRow.width))
+                                }
+                                ToolTip.visible:containsMouse && !pressed && !fxMenu.visible
+                                ToolTip.delay:550
+                                ToolTip.text:win.fxName(fxRow.fx.type)+" · Double-clic pour scinder · Clic droit pour régler"
+                                MotionMenu {
+                                    id:fxMenu
+                                    MenuItem {text:win.fxName(fxRow.fx.type);enabled:false}
+                                    Repeater {
+                                        model:["blur","mono","green","quiet","boost","left","right"].includes(fxRow.fx.type)?[25,50,75,100]:[]
+                                        MenuItem {
+                                            required property int modelData
+                                            text:"Intensité · "+modelData+" %"
+                                            onTriggered:{const f=fxRow.fx;ed.editEffect(fxRow.index,f.type,f.at,f.length,f.lane,modelData)}
+                                        }
+                                    }
+                                    MenuItem {text:"Dupliquer";onTriggered:{const f=fxRow.fx;ed.editEffect(-1,f.type,f.at,f.length,f.lane,f.amount)}}
+                                    MenuItem {text:"Supprimer l’effet…";onTriggered:{
+                                        win.removeFx(fxRow.index)
+                                    }}
+                                }
+                            }
+                            Repeater {model:2;Rectangle {x:index?block.width-5:3;y:8;width:2;height:13;color:win.mint;opacity:0.65}}
+                        }
+                    }
                 }
                 ClipRows { id:visualRows; objectName:"visualRows"; visual: true }
                 Rectangle {id: track; objectName:"track"; Layout.fillWidth:true; Layout.fillHeight:true; color:ed.baseFrames || !ed.count ? "#292929" : "transparent"; radius:4; clip:true
