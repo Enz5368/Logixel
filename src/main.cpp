@@ -1,3 +1,4 @@
+#include "SoundCatalog.h"
 #include "Editor.h"
 #include <QGuiApplication>
 #include <QSettings>
@@ -68,6 +69,7 @@ int main(int argc,char **argv) {
     }
     if (!mlt_factory_init(plugins.constData())) return 2;
     mlt_environment_set("MLT_DATA",dataPath.constData());
+    qmlRegisterType<SoundCatalog>("Logixel",1,0,"SoundCatalog");
     qmlRegisterType<Editor>("Logixel",1,0,"Preview");
     int result=1;
     {
@@ -325,6 +327,124 @@ int main(int argc,char **argv) {
             if (first==editor->currentFrame()) return 43;
             QObject::connect(editor,&Editor::rendered,&app,[&app](bool ok){app.exit(ok?0:44);});
             if (!editor->render(QUrl::fromLocalFile(args[3]),true,640,360)) return 45;
+        } else if (args.size()==4 && args[1]=="--test-transitions") {
+            auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor=window->findChild<Editor*>("editor");
+            auto url=QUrl::fromLocalFile(args[2]);
+            if (!editor->importSource(url) || !editor->insertSource(url,0,0)) return 170;
+            editor->splitVisual(0,45);
+            for (QString name:{"black","flash","defocus","wipe","cross"}) {
+                if (!editor->transition(0,45,24,name) || editor->count()!=90) return 171;
+                if (name!="cross") editor->undoEdit(false);
+            }
+            if (editor->effectList().size()!=3) return 172;
+            editor->configureEffect(0,{{"mask","ellipse"},{"radius",80},{"soft",15}});
+            window->setProperty("fxPanel",true);
+            QMetaObject::invokeMethod(window,"selectFx",Q_ARG(QVariant,QVariant(0)));
+            QTest::qWait(400);
+            window->grabWindow().save(args[3]+".png");
+            QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){if(!ok) qWarning()<<editor->property("status");app.exit(ok?0:173);});
+            if (!editor->render(QUrl::fromLocalFile(args[3]),true,640,360)) return 174;
+        } else if (args.size()==4 && args[1]=="--test-track-mask") {
+            auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
+            auto url=QUrl::fromLocalFile(args[2]);
+            if (!editor->importSource(url) || !editor->insertSource(url,0,0)) return 175;
+            editor->attachEffect("blur",0,60,0,100,editor->visualTracks().first().toMap()["id"].toString());
+            editor->configureEffect(0,{{"mask","ellipse"},{"mx",25},{"my",50},{"radius",18}});
+            editor->trackMask(0,false);
+            if (!QTest::qWaitFor([&]{return !editor->tracking();},15000)) return 176;
+            auto fx=editor->effectList().first().toMap();
+            auto keys=fx["mxKeys"].toList();
+            if (keys.size()<3 || keys.last().toMap()["value"].toDouble()<69 || fx["lost"].toInt()!=-1) {
+                qWarning()<<editor->property("status");return 177;
+            }
+            editor->seek(10);editor->mark(true);editor->seek(19);editor->mark(false);
+            QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){if(!ok) qWarning()<<editor->property("status");app.exit(ok?0:178);});
+            if (!editor->render(QUrl::fromLocalFile(args[3]),false,320,180)) return 179;
+        } else if (args.size()==4 && args[1]=="--test-recipes") {
+            auto *editor=engine.rootObjects().first()->findChild<Editor*>("editor");
+            auto url=QUrl::fromLocalFile(args[2]);
+            if (!editor->importSource(url)) return 164;
+            int failures=0;
+            QTemporaryDir tmp;
+            for (bool audio:{false,true}) {
+                const auto options=editor->treatments(audio);
+                for (int i=0;i<options.size();++i) {
+                    const auto path=tmp.filePath(QString::number(i)+(audio?".wav":".mp4"));
+                    editor->processMedia(url,QUrl::fromLocalFile(path),audio,i,.6);
+                    if (!QTest::qWaitFor([&]{return !editor->busy();},30000)) return 165;
+                    if (QFileInfo(path).size()<100) {
+                        ++failures;qWarning()<<options[i]<<editor->property("status");
+                    }
+                }
+            }
+            if (failures) return 166;
+            if (!editor->insertSource(url,0,0)) return 167;
+            const auto id=editor->visualTracks().first().toMap()["id"].toString();
+            editor->attachEffect("mono",0,30,0,100,id);
+            QVariantList points={QVariantMap{{"at",0},{"value",0}},QVariantMap{{"at",29},{"value",100}}};
+            editor->configureEffect(0,{{"amountKeys",points},{"curve","ease"}});
+            editor->attachEffect("pixel",30,30,0,100,id);
+            editor->configureEffect(1,{{"mask","ellipse"},{"mxKeys",points},{"soft",10}});
+            editor->attachEffect("quiet",0,30,0,100,id);
+            editor->configureEffect(2,{{"amountKeys",points}});
+            int t=60;
+            for (QString type:{"warm","cold","light","contrast","darken","sepia","opacity","saturate","vertical"})
+                editor->attachEffect(type,t++,1,0,80,id);
+            editor->seek(40);
+            QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){if(!ok) qWarning()<<editor->property("status");app.exit(ok?0:168);});
+            if (!editor->render(QUrl::fromLocalFile(args[3]),true,640,360)) return 169;
+        } else if (args.size()==4 && args[1]=="--test-sounds") {
+            auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+            auto *editor=window->findChild<Editor*>("editor");
+            auto *catalog=window->findChild<SoundCatalog*>("soundCatalog");
+            auto *grid=window->findChild<QQuickItem*>("soundGrid");
+            auto *player=window->findChild<Editor*>("soundMonitor");
+            auto *search=window->findChild<QQuickItem*>("soundSearch");
+            if (!catalog || !grid || !search || !player || !QTest::qWaitFor([&]{return !catalog->running();},30000)) return 152;
+            qInfo()<<"Catalogue"<<catalog->items().size()<<catalog->property("failure");
+            if (catalog->items().size()<21 || editor->count()) return 153;
+            window->setProperty("fxPanel",true);window->setProperty("soundPanel",true);
+            search->setProperty("text","inquietante");
+            QTest::qWait(300);
+            if (grid->property("count").toInt()!=1) return 154;
+            auto origin=grid->mapToScene({15,59}).toPoint();
+            QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,origin);
+            QTest::qWait(250);
+            if (!player->playing() || player->property("cursor").toInt()<1 || editor->count()) return 155;
+            QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,origin);
+            if (player->playing()) return 156;
+            auto *track=window->findChild<QQuickItem*>("track");
+            auto a=grid->mapToScene({25,15}).toPoint();
+            auto b=track->mapToScene({track->width()/30.,track->height()/2}).toPoint();
+            QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,a);
+            QTest::mouseMove(window,b,80);
+            QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,b);
+            QTest::qWait(200);
+            if (editor->audioTracks().size()!=1 || qAbs(editor->audioTracks().first().toMap()["offset"].toInt()-30)>1) return 157;
+            const auto clip=editor->audioTracks().first().toMap();
+            auto id=clip["id"].toString();
+            editor->attachEffect("mute",30,60,0,100,id);
+            editor->moveTrack(false,0,0);
+            if (editor->effectList().first().toMap()["at"].toInt()!=0) return 158;
+            editor->splitAudio(0,30);
+            if (editor->effectList().size()!=2) return 159;
+            editor->undoEdit(false);
+            if (!editor->dropSound(catalog->items().first().toMap()["path"].toString(),30)) return 160;
+            editor->loopAudio(1,2);
+            if (editor->audioTracks().size()!=4) return 180;
+            editor->undoEdit(false);
+            if (editor->audioTracks().size()!=2) return 181;
+            search->setProperty("text","");
+            QTest::qWait(300);
+            window->grabWindow().save(args[2]);
+            QTemporaryDir tmp;
+            const auto project=tmp.filePath("sons.logixel");
+            Editor copy;
+            if (!editor->saveProject(QUrl::fromLocalFile(project),true) || !copy.loadProject(project) ||
+                copy.audioTracks().size()!=2 || copy.effectList()!=editor->effectList()) return 161;
+            QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){if(!ok) qWarning()<<editor->property("status");app.exit(ok?0:162);});
+            if (!editor->render(QUrl::fromLocalFile(args[3]),true)) return 163;
         } else if (args.size()==4 && args[1]=="--test-effects") {
             auto *window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
             auto *editor=window->findChild<Editor*>("editor");
@@ -382,7 +502,12 @@ int main(int argc,char **argv) {
             const auto project=folder.filePath("test.logixel");
             Editor copy;
             if (!folder.isValid() || !editor->saveProject(QUrl::fromLocalFile(project),true) ||
-                !copy.loadProject(project) || copy.effectList()!=editor->effectList()) return 151;
+                !copy.loadProject(project) || copy.effectList()!=editor->effectList()) {
+                qWarning()<<copy.property("status")<<copy.effectList().size()<<editor->effectList().size();
+                for(int i=0;i<qMin(copy.effectList().size(),editor->effectList().size());++i)
+                    if (copy.effectList()[i]!=editor->effectList()[i]) qWarning()<<copy.effectList()[i]<<editor->effectList()[i];
+                return 151;
+            }
             QObject::connect(editor,&Editor::rendered,&app,[&app,editor](bool ok){if(!ok) qWarning()<<editor->property("status");app.exit(ok?0:147);});
             if (!editor->render(QUrl::fromLocalFile(args[3]),true,640,360)) return 148;
         } else if (args.size()==4 && (args[1]=="--test-4k" || args[1]=="--test-hdr")) {

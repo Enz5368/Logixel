@@ -22,10 +22,21 @@ Dialog {
         property bool liquid: true
         property bool economy: false
         property bool confirm: false
+        property string soundFolder: ""
+        property string soundStars: "[]"
+        property string soundHistory: "[]"
+        property bool soundHover: false
+        property int soundVolume: 60
+        property bool soundsGrid: false
+        property string presetsJson: "{}"
+        property string fxStars: "[]"
+        property string fxHistory: "[]"
         property bool hover: true
         property bool magnet: false
         property bool software: false
         property int intensity: 80
+        property int libraryWidth:0
+        property int inspectorWidth:0
         property int timelineHeight: 0 // 0 follows the number of tracks
         property int clip: 600
         property int asset: 1200

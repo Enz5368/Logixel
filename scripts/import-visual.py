@@ -153,15 +153,31 @@ def segmenter(model):
     return predict
 
 
-def masks(source, folder, ffmpeg, model, start, count):
+def masks(source, folder, ffmpeg, model, start, count, threshold="50", edge="50", smooth="10", stability="20"):
+    from PIL import ImageFilter
+    previous=None
+    offset=(float(threshold)-50)*3
+    grow=round((float(edge)-50)/10)
+    radius=float(smooth)/22
+    inertia=float(stability)*.0075
     predict = segmenter(model)
     cmd = [ffmpeg, "-nostdin", "-v", "error", "-ss", start, "-i", source,
            "-vf", "fps=30,scale=320:320", "-frames:v", count, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as decoder:
         total = 0
         while data := decoder.stdout.read(320*320*3):
-            predict(Image.frombytes("RGB", (320,320), data)).save(Path(folder) / f"{total}.png")
+            mask=predict(Image.frombytes("RGB", (320,320), data)).point(lambda p:p+offset)
+            if grow:
+                mask=mask.filter(ImageFilter.MaxFilter(1+2*grow) if grow>0 else ImageFilter.MinFilter(1-2*grow))
+            if radius:
+                mask=mask.filter(ImageFilter.GaussianBlur(radius))
+            if previous is not None and inertia:
+                mask=Image.blend(mask,previous,inertia)
+            previous=mask
+            mask.save(Path(folder) / f"{total}.png")
             total += 1
+            if total%5==0 or total==int(count):
+                print(f"{total}/{count}",flush=True)
         if decoder.wait() or not total:
             raise RuntimeError("Décodage impossible")
 
@@ -214,7 +230,13 @@ def animate(source, output):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--motion":
+    if sys.argv[1] == "--track":
+        from track_mask import track
+        track(*sys.argv[2:])
+    elif sys.argv[1] == "--sounds":
+        from sound_catalog import scan
+        scan(*sys.argv[2:])
+    elif sys.argv[1] == "--motion":
         extract_motion(Path(sys.argv[2]), *sys.argv[3:])
     elif sys.argv[1] == "--masks":
         masks(*sys.argv[2:])

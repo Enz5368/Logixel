@@ -146,27 +146,60 @@ ApplicationWindow {
             notify("Effet supprimé",true)
         },key)
     }
+    property bool soundPanel:false
+    onSelectedFxChanged:pickingColor=false
+    property bool pickingColor:false
+    property bool fxGrid:false
     property bool fxPanel:false
     property int fxDrop:-1
     readonly property var presets:[
         ["blur","Flou",60],["cutout","Détourage IA",100],["green","Fond vert",55],
         ["mono","Noir et blanc",100],["mirror","Miroir",100],["negative","Négatif",100],
+        ["pixel","Pixelisation",100],["vertical","Miroir vertical",100],["opacity","Transparence",50],
+        ["warm","Chaleur",65],["cold","Teinte froide",65],["sepia","Sépia",100],
+        ["contrast","Contraste",35],["saturate","Saturation",50],["light","Éclaircir",45],["darken","Assombrir",45],
+        ["phase","Inversion de phase",100],
         ["quiet","Atténuer",65],["boost","Amplifier",50],["mute","Silence",100],
         ["highpass","Coupe-bas · 120 Hz",100],["lowpass","Son étouffé",100],
         ["monoAudio","Mono",100],["left","Vers la gauche",100],["right","Vers la droite",100]
     ]
-    function fxName(type) { return presets.find(p=>p[0]===type)?.[1] || type }
-    function audioFx(type) { return presets.slice(6).some(p=>p[0]===type) }
-    function placeFx(preset,at,lane) {
+    readonly property var transitions:[["cross","Fondu enchaîné",30],["black","Fondu au noir",30],["flash","Flash blanc",16],["defocus","Flou",30],["wipe","Balayage",30]]
+    function fxName(type) { if (type==="black") return "Noir";if(type==="white")return "Blanc";return presets.find(p=>p[0]===type)?.[1] || type }
+    function audioFx(type) { return presets.slice(16).some(p=>p[0]===type) }
+    function placeFx(preset,at,lane,hitId="") {
+        if (fxCategory.currentIndex===8) {
+            if (!ed.transition(lane,at,preset[2],preset[0])) notify(ed.status,false)
+            else {showTimeline();selectFx(ed.effects.length-1)}
+            return
+        }
         const audio=audioFx(preset[0])
         const clips=ed.visualTracks.filter(c=>at>=c.offset && at<c.offset+c.frames)
-        const target=clips.find(c=>c.lane===lane) || clips[clips.length-1]
-        if (!audio && !target) {notify("Dépose l’effet sur une image ou une vidéo.",false);return}
+        const valid=(audio?ed.audioTracks.concat(clips.filter(c=>c.audio)):clips).filter(c=>at>=c.offset && at<c.offset+c.frames)
+        const target=valid.find(c=>c.id===hitId)
+        const visual=clips.find(c=>c.lane===lane) || clips[clips.length-1]
+        if (!audio && !visual) {notify("Dépose l’effet sur une image ou une vidéo.",false);return}
         if (at>=ed.count) {notify("Place l’effet dans le montage.",false);return}
         showTimeline()
-        ed.editEffect(-1,preset[0],at,Math.min(150,(audio?ed.count:target.offset+target.frames)-at),audio?0:target.lane,preset[2])
+        const length=target?target.offset+target.frames-at:Math.min(150,ed.count-at)
+        ed.attachEffect(preset[0],at,length,audio?0:visual.lane,preset[2],target?target.id:"")
+        if (ed.effects.length) selectFx(ed.effects.length-1)
+        prefs.fxHistory=JSON.stringify([preset[0]].concat(JSON.parse(prefs.fxHistory).filter(v=>v!==preset[0])))
         ed.seek(at)
         Qt.callLater(()=>fxRows.positionViewAtEnd())
+    }
+    property string fxId:""
+    function selectFx(i) {
+        win.clipSelection=[]
+        win.activeId=""
+        fxId=ed.effects[i]?.id || ""
+        selectedFx=i
+        win.showProperties=true
+        timelineFocus.forceActiveFocus()
+    }
+    function fold(s) {return s.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase()}
+    function fxTags(type) {
+        return ({blur:"gaussian gaussien",cutout:"suppression du fond background ia",green:"chroma key",
+            pixel:"pixelate masquer",mirror:"flip",quiet:"volume",boost:"volume",opacity:"fondu fade"})[type] || ""
     }
     property int hoverLane:0
     property real dragY:0
@@ -297,7 +330,7 @@ ApplicationWindow {
     Connections {
         target:ed
         function onMediaChanged() {
-            win.selectedFx=-1
+            win.selectedFx=win.fxId?ed.effects.findIndex(f=>f.id===win.fxId):-1
             win.clipsChanged()
             if (Object.keys(win.previousOffsets).length) resetAnimation.restart()
             if (win.clipSelection.length) {
@@ -350,6 +383,24 @@ ApplicationWindow {
         }
         exit:Transition {NumberAnimation {property:"opacity";to:0;duration:win.motionTime/2}}
     }
+    component SideGrip: MouseArea {
+        required property string setting
+        required property Item panel
+        property int sign:1
+        property real origin
+        property real initial
+        width:8;height:panel.height;hoverEnabled:true
+        cursorShape:Qt.SizeHorCursor
+        onPressed:m=>{origin=mapToItem(win.contentItem,m.x,0).x;initial=panel.width}
+        onPositionChanged:m=>{
+            if(pressed) win.prefs[setting]=Math.round(Math.max(200,Math.min(win.width*.33,initial+sign*(mapToItem(win.contentItem,m.x,0).x-origin))))
+        }
+        onDoubleClicked:win.prefs[setting]=0
+        Rectangle {width:3;height:43;radius:2;anchors.centerIn:parent;color:parent.pressed || parent.containsMouse?win.mint:"#434347"}
+        ToolTip.visible:containsMouse && !pressed
+        ToolTip.delay:600
+        ToolTip.text:"Glisser pour ajuster · Double-clic pour réinitialiser"
+    }
     component Card: Rectangle { radius: 6; color: "#19191b"; border.color: "#343438" }
     component Action: Button {
         id: b
@@ -377,6 +428,12 @@ ApplicationWindow {
             return result
         }
         model:groups
+        function clipAt(item,x,y,at) {
+            const p=item.mapToItem(contentItem,x,y)
+            const ix=indexAt(p.x,p.y)
+            if (ix<0 || !visible) return ""
+            return groups[ix].clips.find(c=>at>=c.offset && at<c.offset+c.frames)?.id || ""
+        }
         function laneAt(item,x,y) {
             const point=item.mapToItem(contentItem,x,y)
             const ix=indexAt(point.x,point.y)
@@ -518,7 +575,7 @@ ApplicationWindow {
                     property bool moved: false
                     cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     onPressed: mouse => {
-                        win.selectedFx=-1
+                        win.fxId="";win.selectedFx=-1
                         timelineFocus.forceActiveFocus()
                         win.showTimeline()
                         const id=modelData.id
@@ -571,6 +628,7 @@ ApplicationWindow {
                         MenuItem {text:"Fondu entrée et sortie · 1 s";onTriggered:ed.fadeClip(rows.visual,index,30)}
                         MenuItem {text:"Retirer les fondus";onTriggered:ed.fadeClip(rows.visual,index,0)}
                         MenuItem {text:"Supprimer la piste…";onTriggered:win.deleteClips(laneRow.modelData.clips.map(c=>c.id),false,true)}
+                        MenuItem {text:"Répéter le son…";visible:!rows.visual;onTriggered:{repeatAudio.soundIndex=row.index;repeatAudio.open()}}
                         MenuItem {text:"Volume et fondus…";visible:!rows.visual || !!modelData.audio;onTriggered:audioDialog.edit(rows.visual,index,modelData)}
                         MenuItem {
                             visible:!rows.visual || !!modelData.audio
@@ -721,12 +779,38 @@ ApplicationWindow {
             else win.notify("Relocalisation impossible · "+ed.status)
         }
     }
+    Dialog {
+        id:repeatAudio
+        property int soundIndex:-1
+        modal:true;anchors.centerIn:parent;title:"Répétitions supplémentaires"
+        standardButtons:Dialog.Ok|Dialog.Cancel
+        SpinBox {id:repeatCount;from:1;to:32;value:2;editable:true}
+        onAccepted:ed.loopAudio(soundIndex,repeatCount.value)
+    }
     FileDialog {id: projectOpen; nameFilters:["Projet Logixel (*.logixel)"]; onAccepted: ed.openProjectWindow(selectedFile)}
     FileDialog {id:relocate; onAccepted:ed.replacementChosen(selectedFile); onRejected:ed.replacementChosen("")}
     FileDialog {id:derived;property bool animated:false;fileMode:FileDialog.SaveFile;defaultSuffix:animated?"mp4":"mov"
         onAccepted:ed.generateMedia(win.chosen[0].url,selectedFile,animated)}
     FileDialog {id:motionFile;fileMode:FileDialog.SaveFile;defaultSuffix:"mp4";title:"Enregistrer la composante animée"
         onAccepted:ed.generateMedia(win.chosen[0].url,selectedFile,false,true)}
+    Dialog {
+        id:studio
+        modal:true;anchors.centerIn:parent;title:"Créer une copie traitée"
+        property url sourceFile
+        width:Math.min(win.width-40,400)
+        standardButtons:Dialog.Ok|Dialog.Cancel
+        ColumnLayout {
+            anchors.fill:parent
+            ComboBox {id:kind;Layout.fillWidth:true;model:["Image et vidéo · MP4","Audio · WAV"]}
+            ComboBox {id:recipe;Layout.fillWidth:true;model:ed.treatments(kind.currentIndex===1)}
+            Label {text:"Réglage · "+Math.round(strength.value*100)+" %";visible:strength.visible}
+            Slider {id:strength;visible:!(kind.currentIndex===1?[21]:[0,9,10,12,13]).includes(recipe.currentIndex);Layout.fillWidth:true;from:0.01;to:1;value:0.6}
+            Label {Layout.fillWidth:true;wrapMode:Text.WordWrap;text:"La copie du média entier sera ajoutée à la bibliothèque. Le montage et le fichier source restent intacts."}
+        }
+        onAccepted:studioSave.open()
+    }
+    FileDialog {id:studioSave;fileMode:FileDialog.SaveFile;defaultSuffix:kind.currentIndex===1?"wav":"mp4"
+        onAccepted:ed.processMedia(studio.sourceFile,selectedFile,kind.currentIndex===1,recipe.currentIndex,strength.value)}
     Dialog {id:variantDialog;modal:true;anchors.centerIn:parent;title:"Variante du média";standardButtons:Dialog.Ok|Dialog.Cancel
         onAccepted:effectFile.open()
         GridLayout {columns:2
@@ -792,6 +876,13 @@ ApplicationWindow {
     Shortcut {sequence:"Ctrl+S"; enabled:!ed.busy; onActivated:{projectSave.portable=false; projectSave.open()}}
     Shortcut {sequence:"Ctrl+Z";enabled:!typing && !guard.visible;onActivated:win.history(false)}
     Shortcut {sequence:"Ctrl+Y";enabled:!typing && !guard.visible;onActivated:win.history(true)}
+    Shortcut {sequence:"Ctrl+C";enabled:!ed.busy && !typing && !guard.visible;onActivated:{
+        if (win.selectedFx>=0) ed.archiveEffect(win.selectedFx)
+        else if (win.clipSelection.length===1) {
+            const id=win.clipSelection[0], i=ed.visualTracks.findIndex(v=>v.id===id)
+            ed.copyClip(i>=0,i>=0?i:ed.audioTracks.findIndex(v=>v.id===id))
+        }
+    }}
     Shortcut {sequence:"Ctrl+V";enabled:!ed.busy && !typing && !guard.visible;onActivated:ed.pasteClip(ed.cursor)}
     FileDialog {id: pick; fileMode: FileDialog.OpenFiles; title: "Importer un média"; nameFilters: ["Tous les médias (*)", "Photos (*.jpg *.jpeg *.png *.heic *.heif *.avif *.webp *.tif *.bmp)", "Diaporamas et PDF (*.pdf *.pptx *.ppt *.pps *.ppsx *.odp)", "Audio (*.mp3 *.m4a *.aac *.wav *.ogg *.flac *.opus *.amr)", "Vidéo (*.mov *.mp4 *.m4v *.mkv *.webm *.avi *.3gp)", "Tous les fichiers (*)"]; onAccepted: win.importFiles(selectedFiles)}
     FileDialog {id: save; title: win.exportFull ? "Exporter le montage" : "Exporter la sélection"; fileMode: FileDialog.SaveFile; defaultSuffix: outputType.currentText; nameFilters: [outputType.currentText.toUpperCase()+" (*."+outputType.currentText+")"]; onAccepted:exportPanel.begin(selectedFile)}
@@ -836,33 +927,86 @@ ApplicationWindow {
             id: upperPanels
             objectName: "upperPanels"
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 8
-            Layout.minimumHeight: 210
-            Card {visible:!win.immersive; Layout.preferredWidth: Math.max(192,Math.min(244,win.width*0.19)); Layout.fillHeight: true
+            Layout.minimumHeight: win.fxPanel ? Math.min(300,Math.max(210,win.height-408)) : 210
+            Card {
+                id:libraryPanel
+                visible:!win.immersive
+                Layout.preferredWidth:Math.min(win.width*.33,win.prefs.libraryWidth || Math.max(200,Math.min(260,win.width*.205)))
+                Layout.fillHeight:true
+                SideGrip {setting:"libraryWidth";panel:libraryPanel;x:parent.width}
+
+                SoundShelf {
+                    anchors.fill:parent;anchors.margins:9
+                    visible:win.fxPanel && win.soundPanel
+                    host:win;editor:ed;panel:workspace;scaleItem:ruler
+                    onBack:win.soundPanel=false
+                }
                 ColumnLayout {
-                    visible:win.fxPanel
+                    visible:win.fxPanel && !win.soundPanel
                     anchors.fill:parent;anchors.margins:10;spacing:6
                     RowLayout {
                         Cap {text:"Effets";Layout.fillWidth:true}
-                        Button {text:"Médias";onClicked:win.fxPanel=false}
+                        Button {text:win.fxGrid?"Liste":"Grille";implicitHeight:26;onClicked:win.fxGrid=!win.fxGrid}
                     }
-                    Txt {text:"Glisser sur le montage ou + à la tête de lecture";color:win.soft;Layout.fillWidth:true;wrapMode:Text.WordWrap}
-                    ListView {
+                    Action {text:"Sons et bruitages";accent:true;Layout.fillWidth:true;onClicked:win.soundPanel=true}
+                    TextField {id:fxSearch;implicitHeight:30;Layout.fillWidth:true;placeholderText:"Rechercher un effet"}
+                    ComboBox {id:fxCategory;implicitHeight:30;Layout.fillWidth:true;model:["Tous les effets","Favoris","Récents","Photo et vidéo","Audio","Couleurs","Flous et masques","Intelligence artificielle","Transitions"]}
+                    GridView {
                         clip:true;Layout.fillWidth:true;Layout.fillHeight:true
-                        model:win.presets;spacing:4
+                        cellWidth:Math.floor(width/(win.fxGrid?2:1))
+                        cellHeight:win.fxGrid?90:43
+                        model:{
+                            const category=fxCategory.currentIndex
+                            const recent=JSON.parse(win.prefs.fxHistory), stars=JSON.parse(win.prefs.fxStars)
+                            if (category===8) return win.transitions.filter(p=>win.fold(p[1]).includes(win.fold(fxSearch.text)))
+                            const items=win.presets.filter((p,i)=>{
+                                if (!win.fold(p[0]+" "+p[1]+" "+win.fxTags(p[0])).includes(win.fold(fxSearch.text))) return false
+                                return [true,stars.includes(p[0]),recent.includes(p[0]),i<16,i>=16,i>=9 && i<16,["blur","pixel","green","cutout"].includes(p[0]),p[0]==="cutout"][category]
+                            })
+                            return category===2?items.sort((a,b)=>recent.indexOf(a[0])-recent.indexOf(b[0])):items
+                        }
                         ScrollBar.vertical:ScrollBar {}
                         delegate:Column {
                             required property var modelData
                             required property int index
-                            width:ListView.view.width-9
-                            Cap {visible:index===0 || index===6;height:26;text:index===0?"PHOTO ET VIDÉO":"AUDIO · MIX COMPLET"}
+                            width:GridView.view.cellWidth-6
                             Rectangle {
-                                width:parent.width;height:38;radius:5
+                                width:parent.width;height:win.fxGrid?85:38;radius:5
                                 color:fxDrag.containsMouse?"#39363a":"#262629"
-                                Txt {anchors.left:parent.left;anchors.leftMargin:9;anchors.verticalCenter:parent.verticalCenter;text:modelData[1]}
+                                Preview {
+                                    id:demo
+                                    x:3;y:4;width:win.fxGrid?parent.width-6:43;height:30
+                                    visible:fxCategory.currentIndex!==8 && !win.audioFx(modelData[0]) && !["green","cutout"].includes(modelData[0])
+                                    function refresh() {if (visible) effectThumbnail(ed,modelData[0],modelData[2])}
+                                    Component.onCompleted:Qt.callLater(refresh)
+                                    onVisibleChanged:if (visible) Qt.callLater(refresh)
+                                    Timer {
+                                        property real phase:0
+                                        interval:75;repeat:true
+                                        running:demo.visible && fxDrag.containsMouse && win.effects && win.prefs.hover && !ed.playing && !fxDrag.pressed
+                                        onTriggered:{
+                                            phase+=0.28
+                                            demo.effectThumbnail(ed,modelData[0],Math.round(50-50*Math.cos(phase)))
+                                        }
+                                        onRunningChanged:if (!running) demo.refresh()
+                                    }
+                                }
+                                Txt {x:win.fxGrid?4:demo.visible?51:7;width:parent.width-(win.fxGrid?8:demo.visible?118:74);y:win.fxGrid?34:9;text:modelData[1];elide:Text.ElideRight;font.pixelSize:win.fxGrid?11:13}
+                                Cap {visible:win.fxGrid && !demo.visible;text:fxCategory.currentIndex===8?"Transition":win.audioFx(modelData[0])?"Audio":"Image";x:4;y:9}
+                                Button {
+                                    z:2;y:win.fxGrid?50:0;anchors.right:parent.right;anchors.rightMargin:35;width:28;height:win.fxGrid?32:38
+                                    visible:fxCategory.currentIndex!==8
+                                    property var stars:JSON.parse(win.prefs.fxStars)
+                                    text:stars.includes(modelData[0])?"★":"☆"
+                                    onClicked:win.prefs.fxStars=JSON.stringify(stars.includes(modelData[0])?stars.filter(v=>v!==modelData[0]):stars.concat([modelData[0]]))
+                                }
                                 MouseArea {
                                     id:fxDrag
+                                    ToolTip.visible:containsMouse && !pressed
+                                    ToolTip.delay:550
+                                    ToolTip.text:modelData[1]+(fxCategory.currentIndex===8?" · Glisser sur une jonction":" · Glisser sur un clip")
                                     objectName:"fx-"+modelData[0]
-                                    anchors.fill:parent;anchors.rightMargin:34
+                                    anchors.fill:parent;anchors.rightMargin:win.fxGrid?0:64;anchors.bottomMargin:win.fxGrid?34:0
                                     enabled:!ed.busy;hoverEnabled:true;preventStealing:true
                                     cursorShape:pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor
                                     function destination(m) {
@@ -875,11 +1019,14 @@ ApplicationWindow {
                                     onReleased:m=>{
                                         const at=destination(m)
                                         win.fxDrop=-1
-                                        if (at>=0) win.placeFx(modelData,at,visualRows.laneAt(this,m.x,m.y))
+                                        if (at>=0) {
+                                            const id=visualRows.clipAt(this,m.x,m.y,at) || audioRows.clipAt(this,m.x,m.y,at)
+                                            win.placeFx(modelData,at,visualRows.laneAt(this,m.x,m.y),id)
+                                        }
                                     }
                                 }
-                                Button {anchors.right:parent.right;width:34;height:38;text:"+";enabled:!ed.busy
-                                    onClicked:win.placeFx(modelData,ed.cursor,win.activeLane)}
+                                Button {y:win.fxGrid?50:0;anchors.right:parent.right;width:34;height:win.fxGrid?32:38;text:"+";enabled:!ed.busy
+                                    onClicked:win.placeFx(modelData,ed.cursor,win.activeLane,win.clipSelection[0] || "")}
                             }
                         }
                     }
@@ -1064,6 +1211,11 @@ ApplicationWindow {
                             }
                         }
                     }
+                    Action {visible:win.chosen.length===1;enabled:!ed.busy;text:"Traiter une copie…";onClicked:{
+                        studio.sourceFile=win.chosen[0].url
+                        kind.currentIndex=win.chosen[0].kind==="Audio"?1:0
+                        recipe.currentIndex=0;studio.open()
+                    }}
                     Action {visible:win.chosen.length===1 && !!win.chosen[0].motion;text:"Extraire la séquence animée…";onClicked:motionFile.open()}
                     Action {visible:win.chosen.length===1 && !!win.chosen[0].pages;text:win.expandedDoc===win.chosen[0]?.url.toString()?"Masquer les pages":"Afficher les pages";onClicked:win.expandedDoc=win.expandedDoc===win.chosen[0].url.toString()?"":win.chosen[0].url.toString()}
                     Action {visible:win.chosen.length===1 && /\.(pptx?|ppsx?)$/i.test(win.chosen[0].url.toString());enabled:!ed.busy;text:"Version animée…";onClicked:{derived.animated=true;derived.open()}}
@@ -1072,16 +1224,92 @@ ApplicationWindow {
                 }
             }
             Card {Layout.fillWidth: true; Layout.fillHeight: true
+                SideGrip {visible:propertiesPanel.visible;setting:"inspectorWidth";panel:propertiesPanel;x:parent.width;sign:-1}
                 ColumnLayout {anchors.fill: parent; anchors.margins: 12; spacing: 8
                     Cap {text: win.sourceView?"Aperçu du média":"Aperçu du montage"}
                     Rectangle {Layout.fillWidth: true; Layout.fillHeight: true; color: "#161616"; radius: 4; clip: true
                         Preview {id: ed; objectName: "editor"; anchors.fill: parent}
+                        MouseArea {
+                            z:20;anchors.fill:parent;visible:win.pickingColor
+                            cursorShape:Qt.CrossCursor
+                            acceptedButtons:Qt.LeftButton|Qt.RightButton
+                            onClicked:m=>{
+                                win.pickingColor=false
+                                const color=ed.sampleColor(m.x,m.y)
+                                if (m.button===Qt.LeftButton && color && ed.effects[win.selectedFx]?.type==="green")
+                                    ed.configureEffect(win.selectedFx,{color:color})
+                            }
+                        }
                         Rectangle {anchors.fill:parent;color:"#161616";visible:win.sourceView}
                         Preview {id:sourceMonitor;anchors.fill:parent;visible:win.sourceView}
                         MouseArea {
                             anchors.fill: parent
                             enabled: ed.count > 0 && !ed.busy && !win.sourceView
                             onDoubleClicked: ed.splitPreview()
+                        }
+                        Item {
+                            id:maskArea
+                            z:12
+                            readonly property var target:ed.visualTracks.find(c=>c.id===fxControls.fx.owner)
+                            readonly property real aspect:target?.aspect || 1
+                            readonly property real frameWidth:Math.min(parent.width,parent.height*720/406)
+                            readonly property real frameHeight:frameWidth*406/720
+                            readonly property real crop:(target?.crop||0)/100
+                            readonly property real factor:(target?.size||100)/100/Math.max(.1,1-crop)
+                            width:Math.min(frameWidth,frameHeight*aspect)*factor
+                            height:width/aspect
+                            x:(parent.width-width)/2+frameWidth*((target?.x??.5)-.5)
+                            y:(parent.height-height)/2+frameHeight*((target?.y??.5)-.5)
+                            rotation:target?.rotation||0
+                            visible:!ed.playing && !win.sourceView && !!target && !!fxControls.fx.mask && !fxControls.fx.disabled &&
+                                ed.cursor>=fxControls.fx.at && ed.cursor<fxControls.fx.at+fxControls.fx.length
+                            Rectangle {
+                                id:maskOutline
+                                property real cx:fxControls.centerX
+                                property real cy:fxControls.centerY
+                                property real diameter:fxControls.diameter
+                                width:parent.width*diameter/100;height:parent.height*diameter/100
+                                x:parent.width*cx/100-width/2;y:parent.height*cy/100-height/2
+                                color:"transparent";border.width:1;border.color:win.mint
+                                radius:fxControls.fx.mask==="ellipse"?Math.min(width,height)/2:0
+                                MouseArea {
+                                    anchors.fill:parent;cursorShape:Qt.SizeAllCursor;enabled:!ed.busy
+                                    property point start
+                                    onPressed:m=>{start=Qt.point(m.x-width/2,m.y-height/2)}
+                                    onPositionChanged:m=>{
+                                        if (!pressed) return
+                                        const p=mapToItem(maskArea,m.x,m.y)
+                                        maskOutline.cx=Math.max(0,Math.min(100,(p.x-start.x)*100/maskArea.width))
+                                        maskOutline.cy=Math.max(0,Math.min(100,(p.y-start.y)*100/maskArea.height))
+                                    }
+                                    onReleased:{
+                                        fxControls.placeMask(maskOutline.cx,maskOutline.cy)
+                                        maskOutline.cx=Qt.binding(()=>fxControls.centerX)
+                                        maskOutline.cy=Qt.binding(()=>fxControls.centerY)
+                                    }
+                                    onCanceled:{
+                                        maskOutline.cx=Qt.binding(()=>fxControls.centerX)
+                                        maskOutline.cy=Qt.binding(()=>fxControls.centerY)
+                                    }
+                                }
+                                Rectangle {
+                                    width:13;height:13;radius:6;color:win.mint
+                                    x:parent.width-6;y:parent.height/2-6
+                                    MouseArea {
+                                        anchors.fill:parent;cursorShape:Qt.SizeHorCursor;enabled:!ed.busy
+                                        onPositionChanged:m=>{
+                                            if (!pressed) return
+                                            const p=mapToItem(maskArea,m.x,m.y)
+                                            maskOutline.diameter=Math.max(2,Math.min(100,2*(100*p.x/maskArea.width-maskOutline.cx)))
+                                        }
+                                        onReleased:{
+                                            fxControls.sizeMask(maskOutline.diameter)
+                                            maskOutline.diameter=Qt.binding(()=>fxControls.diameter)
+                                        }
+                                        onCanceled:maskOutline.diameter=Qt.binding(()=>fxControls.diameter)
+                                    }
+                                }
+                            }
                         }
                         Item {
                             id:canvasBounds
@@ -1195,9 +1423,18 @@ ApplicationWindow {
                         Action {text:win.immersive?"Quitter le plein écran":"⛶";implicitWidth:win.immersive?170:36;onClicked:win.fullscreen();ToolTip.visible:hovered;ToolTip.text:"Plein écran · F11"}
                         Action {visible:win.sourceView;text:"Montage";onClicked:win.showTimeline()}
                         Item {Layout.fillWidth:true}
-                        Rectangle {
-                            visible:win.width>1000; width:68;height:5;color:"#343438";radius:2
-                            Rectangle {width:parent.width*(win.sourceView?sourceMonitor.level:ed.level);height:5;color:"#6ba99d"}
+                        Column {
+                            visible:win.width>1000;spacing:3
+                            Repeater {
+                                model:2
+                                Rectangle {
+                                    required property int index
+                                    property var monitor:win.sourceView?sourceMonitor:ed
+                                    property real peak:index?monitor.rightPeak:monitor.leftPeak
+                                    width:68;height:5;color:"#343438";radius:2
+                                    Rectangle {width:parent.width*Math.min(1,parent.peak);height:5;color:parent.peak>=1?"#e95e62":parent.peak>.83?"#ebc376":"#6ba99d"}
+                                }
+                            }
                         }
                         Txt {text: win.tc(win.sourceView?sourceMonitor.cursor:ed.cursor); font.family: "Consolas"; color: win.mint}
                     }
@@ -1208,7 +1445,8 @@ ApplicationWindow {
                 Behavior on expansion {NumberAnimation {duration:win.effects?210:0;easing.type:Easing.OutCubic}}
                 visible:!win.immersive && expansion>0
                 clip:true
-                Layout.preferredWidth:expansion*Math.max(206,Math.min(230,win.width*0.19))
+                id:propertiesPanel
+                Layout.preferredWidth:expansion*Math.min(win.width*.33,Math.max(230,win.prefs.inspectorWidth || Math.min(290,win.width*.23)))
                 Layout.fillHeight:true
                 ScrollView {
                     id: inspector
@@ -1220,6 +1458,12 @@ ApplicationWindow {
                     ColumnLayout {
                         width: Math.max(0,inspector.availableWidth-10)
                         spacing: 6
+                    EffectInspector {
+                        id:fxControls
+                        Layout.minimumWidth:0;Layout.preferredWidth:160
+                        visible:win.selectedFx>=0
+                        Layout.fillWidth:true;host:win;editor:ed
+                    }
                     Cap {text: "Propriétés"}
                     Txt {text: "Source"; font.weight: Font.DemiBold}
                     Txt {text: ed.description||"—"; color: win.soft; Layout.fillWidth: true; wrapMode: Text.Wrap}
@@ -1401,10 +1645,11 @@ ApplicationWindow {
                             x:(move.at-win.viewStart)*fxRow.width/win.span
                             width:Math.max(6,move.len*fxRow.width/win.span)
                             height:29;radius:4;clip:true
+                            opacity:fxRow.fx.disabled?0.45:1
                             color:win.audioFx(fxRow.fx.type)?"#21554f":"#574366"
                             border.color:win.selectedFx===fxRow.index || move.containsMouse?win.mint:"transparent"
                             Txt {anchors.fill:parent;anchors.leftMargin:10;verticalAlignment:Text.AlignVCenter
-                                text:"Fx · "+win.fxName(fxRow.fx.type)+(win.audioFx(fxRow.fx.type)?" · Mix":" · Piste "+fxRow.fx.lane)}
+                                text:"Fx · "+(fxRow.fx.title || win.fxName(fxRow.fx.type))+(fxRow.fx.owner?" · Clip":win.audioFx(fxRow.fx.type)?" · Mix":" · Piste "+fxRow.fx.lane)}
                             MouseArea {
                                 id:move
                                 anchors.fill:parent;hoverEnabled:true;preventStealing:true
@@ -1418,15 +1663,12 @@ ApplicationWindow {
                                 function edge(x) {const w=Math.min(9,width/4);return x<w?-1:x>width-w?1:0}
                                 cursorShape:edge(mouseX)?Qt.SizeHorCursor:Qt.OpenHandCursor
                                 onPressed:m=>{
-                                    win.clipSelection=[]
-                                    win.activeId=""
-                                    win.selectedFx=fxRow.index
-                                    timelineFocus.forceActiveFocus()
+                                    win.selectFx(fxRow.index)
                                     origin=mapToItem(fxRow,m.x,0).x;mode=edge(m.x);moved=false
                                     if (m.button===Qt.RightButton) fxMenu.popup()
                                 }
                                 onPositionChanged:m=>{
-                                    if (!(pressedButtons & Qt.LeftButton)) return
+                                    if (fxRow.fx.locked || !(pressedButtons & Qt.LeftButton)) return
                                     const delta=mapToItem(fxRow,m.x,0).x-origin
                                     if (!moved && Math.abs(delta)<3) return
                                     moved=true
@@ -1448,7 +1690,7 @@ ApplicationWindow {
                                         ed.editEffect(fxRow.index,f.type,at,len,lane,f.amount)
                                 }
                                 onDoubleClicked:m=>{
-                                    if (m.button===Qt.LeftButton) ed.splitEffect(fxRow.index,Math.round(win.viewStart+mapToItem(fxRow,m.x,0).x*win.span/fxRow.width))
+                                    if (!fxRow.fx.locked && m.button===Qt.LeftButton) ed.splitEffect(fxRow.index,Math.round(win.viewStart+mapToItem(fxRow,m.x,0).x*win.span/fxRow.width))
                                 }
                                 ToolTip.visible:containsMouse && !pressed && !fxMenu.visible
                                 ToolTip.delay:550
@@ -1464,7 +1706,8 @@ ApplicationWindow {
                                             onTriggered:{const f=fxRow.fx;ed.editEffect(fxRow.index,f.type,f.at,f.length,f.lane,modelData)}
                                         }
                                     }
-                                    MenuItem {text:"Dupliquer";onTriggered:{const f=fxRow.fx;ed.editEffect(-1,f.type,f.at,f.length,f.lane,f.amount)}}
+                                    MenuItem {text:"Copier l’effet";onTriggered:ed.archiveEffect(fxRow.index)}
+                                    MenuItem {text:"Dupliquer";onTriggered:ed.cloneEffect(fxRow.index)}
                                     MenuItem {text:"Supprimer l’effet…";onTriggered:{
                                         win.removeFx(fxRow.index)
                                     }}

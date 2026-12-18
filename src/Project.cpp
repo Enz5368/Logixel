@@ -123,7 +123,13 @@ bool Editor::restore(const QJsonObject &state) {
     effects.clear();
     for (const auto &v:state["effects"].toArray()) {
         auto m=v.toObject();
+        int before=effects.size();
         editEffect(-1,m["type"].toString(),m["at"].toInt(),m["length"].toInt(),m["lane"].toInt(),m["amount"].toInt());
+        if (effects.size()>before) {
+            auto item=effects.last().toMap();
+            for (auto it=m.begin();it!=m.end();++it) if (!item.contains(it.key()) || it.key()=="id") item[it.key()]=it.value().toVariant();
+            effects.last()=item;
+        }
     }
     captions=state["captions"].toArray().toVariantList();
     if (!captions.isEmpty() && !ensureCanvas()) return false;
@@ -204,6 +210,13 @@ void Editor::detachAudio(int i) {
     auto &l=layers[i];
     if (!addAudio(l.original)) return;
     auto &s=sounds.last(); s.offset=l.offset; s.length=l.length; s.in=l.in; s.gain=l.gain; s.fade=l.fade; l.audio=false;
+    for (auto &v:effects) {
+        auto fx=v.toMap();
+        const QStringList audioTypes={"mute","quiet","boost","lowpass","highpass","monoAudio","left","right","phase"};
+        if (fx["owner"]==l.id && audioTypes.contains(fx["type"].toString())) {
+            fx["owner"]=s.id;v=fx;
+        }
+    }
     updateDuration(); emit mediaChanged(); emit changed();
 }
 
@@ -274,6 +287,7 @@ QString Editor::insertSelection(const QVariantList &selection,int frame,int lane
         frame+=item["frames"].toInt();
     }
     restoring=false;
+    emit mediaChanged();
     return inserted;
 }
 bool Editor::insertSource(const QUrl &url,int frame,int lane) {
@@ -327,12 +341,50 @@ bool Editor::previewAsset(const QUrl &url,Editor *monitor) {
     // The catalog owns its prepared source, including converted pages and HDR proxies.
     return monitor->loadVideo(a.path,a.path,a.w,a.h,a.codec,a.audio,a.soundOnly);
 }
+void Editor::archiveEffect(int index) {
+    if (index>=0 && index<effects.size()) savedEffect=effects[index].toMap();
+}
+
+void Editor::loopAudio(int i,int repeats) {
+    if (busy() || i<0 || i>=sounds.size() || repeats<1 || repeats>32) return;
+    auto doc=snapshot();
+    auto tracks=doc["audio"].toArray(),blocks=doc["effects"].toArray();
+    const auto source=tracks[i].toObject();
+    int frames=source["length"].toInt();
+    if (qint64(source["at"].toInt())+qint64(frames)*(repeats+1)>INT_MAX) return;
+    for (int n=1;n<=repeats;++n) {
+        auto clip=source;
+        auto id=QUuid::createUuid().toString();
+        clip["id"]=id;clip["at"]=source["at"].toInt()+n*frames;tracks.append(clip);
+        for (auto v:effects) {
+            auto f=v.toMap();
+            if (f["owner"].toString()!=source["id"].toString()) continue;
+            f["owner"]=id;f["id"]=QUuid::createUuid().toString();
+            f["at"]=f["at"].toInt()+n*frames;f["anchor"]=f["anchor"].toInt()+n*frames;
+            blocks.append(QJsonObject::fromVariantMap(f));
+        }
+    }
+    doc["audio"]=tracks;doc["effects"]=blocks;doc["limit"]=std::max(doc["limit"].toInt(),source["at"].toInt()+(repeats+1)*frames);
+    checkpoint();restoring=true;
+    if (!restore(doc)) {restore(past.takeLast());error("Répétition impossible.");}
+    restoring=false;
+}
+
 void Editor::copyClip(bool visual,int i) {
     const auto clips=snapshot()[visual?"visual":"audio"].toArray();
     if (i<0 || i>=clips.size()) return;
+    savedEffect.clear();
+    clipboardEffects.clear();
+    for (auto v:effects) if (v.toMap()["owner"].toString()==clips[i].toObject()["id"].toString()) clipboardEffects<<v;
     clipboardVisual=visual; clipboardClip=clips[i].toObject();
 }
 void Editor::pasteClip(int frame) {
+    if (!busy() && !savedEffect.isEmpty() && frame>=0 && frame<frames) {
+        auto fx=savedEffect;fx["id"]=QUuid::createUuid().toString();fx["at"]=frame;
+        fx["length"]=std::min(frames-frame,fx["length"].toInt());
+        fx.remove("owner");fx.remove("anchor");
+        checkpoint();effects.append(fx);showFrame(false);emit mediaChanged();emit changed();return;
+    }
     if (clipboardClip.isEmpty() || removedMedia.contains(clipboardClip["source"].toString()) || busy()) return;
     auto c=clipboardClip; c["id"]=QUuid::createUuid().toString(); c["at"]=std::max(0,frame);
     auto doc=snapshot();
@@ -343,6 +395,15 @@ void Editor::pasteClip(int frame) {
         c["lane"]=lane;
     }
     list.append(c);doc[key]=list;
+    auto attached=doc["effects"].toArray();
+    for (auto v:clipboardEffects) {
+        auto fx=v.toMap();
+        fx["at"]=fx["at"].toInt()+c["at"].toInt()-clipboardClip["at"].toInt();
+        fx["anchor"]=c["at"].toInt()-c["in"].toInt();fx["lane"]=c["lane"].toInt();
+        fx["owner"]=c["id"].toString();fx["id"]=QUuid::createUuid().toString();
+        attached.append(QJsonObject::fromVariantMap(fx));
+    }
+    doc["effects"]=attached;
     checkpoint();restoring=true;const bool ok=restore(doc);restoring=false;
     if (!ok) error("Collage impossible.");
 }

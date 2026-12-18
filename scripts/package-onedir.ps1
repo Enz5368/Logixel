@@ -1,3 +1,4 @@
+param([string]$OutputDirectory = 'dist/Logixel-dev-win64')
 $ErrorActionPreference='Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 $localTools=Join-Path (Get-Location) '.deps/mingw64/bin'
@@ -6,7 +7,7 @@ $mltCompiler=Split-Path (Get-Command gcc).Source
 & "$PSScriptRoot/build.ps1" Release
 & "$PSScriptRoot/build-media-reader.ps1"
 & "$PSScriptRoot/install-speech.ps1"
-$out=Join-Path (Get-Location) 'dist/Logixel-dev-win64'
+$out=[IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory))
 $qt=(Resolve-Path .deps/qt/6.8.3/mingw_64).Path
 $sdk=(Resolve-Path .deps/mlt-sdk).Path
 $ff=(Get-ChildItem .deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1).FullName
@@ -14,6 +15,10 @@ $cc=(Resolve-Path .deps/qt/Tools/mingw1310_64/bin).Path
 $env:Path="$qt/bin;$cc;"+$env:Path
 foreach($dir in '','plugins/mlt','share/mlt-7','licenses'){
     New-Item -ItemType Directory -Force (Join-Path $out $dir) | Out-Null
+}
+if (Test-Path -LiteralPath 'asset/sound') {
+    New-Item -ItemType Directory -Force "$out/asset" | Out-Null
+    Copy-Item -LiteralPath 'asset/sound' -Destination "$out/asset" -Recurse -Force
 }
 Copy-Item build/qtkit/Release/Logixel.exe $out -Force
 New-Item -ItemType Directory -Force "$out/speech" | Out-Null
@@ -44,6 +49,8 @@ Copy-Item "$qt/sbom/*" "$out/licenses/Qt-SBOM" -Recurse -Force
 foreach ($lib in 'gcc','mingw-w64','winpthreads') {
     Copy-Item "$cc/../licenses/$lib" "$out/licenses/MinGW" -Recurse -Force
 }
+New-Item -ItemType Directory -Force "$out/licenses/OpenCV" | Out-Null
+Get-ChildItem .deps/venv/Lib/site-packages -Directory -Filter opencv_python_headless-*.dist-info | Get-ChildItem -Filter 'LICENSE*' -File -Recurse | Copy-Item -Destination "$out/licenses/OpenCV" -Force
 Copy-Item .deps/notices/* "$out/licenses" -Force
 & "$out/ffmpeg.exe" -version | Out-File "$out/licenses/ffmpeg-build.txt" -Encoding utf8
 if($LASTEXITCODE){throw 'FFmpeg indisponible'}

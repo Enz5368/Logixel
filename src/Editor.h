@@ -20,6 +20,11 @@ class Editor : public QQuickPaintedItem {
     Q_PROPERTY(QUrl importImage MEMBER importImage NOTIFY changed)
     Q_PROPERTY(QUrl importGray MEMBER importGray NOTIFY changed)
     Q_PROPERTY(double progress MEMBER progress NOTIFY changed)
+    Q_PROPERTY(int monitorGain MEMBER monitorGain)
+    Q_PROPERTY(bool repeatMonitor MEMBER repeatMonitor)
+    Q_PROPERTY(double leftPeak MEMBER leftPeak NOTIFY changed)
+    Q_PROPERTY(double rightPeak MEMBER rightPeak NOTIFY changed)
+    Q_PROPERTY(bool tracking READ tracking NOTIFY changed)
     Q_PROPERTY(double level MEMBER level NOTIFY changed)
     Q_PROPERTY(QString speed MEMBER speed NOTIFY changed)
     Q_PROPERTY(int revision MEMBER revision NOTIFY changed)
@@ -53,8 +58,23 @@ public:
     void paint(QPainter *painter) override;
     QVariantList effectList() const { return effects; }
     bool masking() const { return maskJob.state()!=QProcess::NotRunning; }
+    Q_INVOKABLE void configureEffect(int index,const QVariantMap &settings);
+    bool tracking() const { return tracker.state()!=QProcess::NotRunning; }
+    Q_INVOKABLE void trackMask(int index,bool face);
+    Q_INVOKABLE void stopTracking() { if (tracking()) tracker.kill(); }
+    Q_INVOKABLE bool transition(int lane,int at,int span,QString kind);
+    Q_INVOKABLE void effectThumbnail(Editor *source,QString type,int intensity);
+    Q_INVOKABLE void previewSetting(int index,QString key,int value);
+    Q_INVOKABLE QString sampleColor(double x,double y) const;
+    Q_INVOKABLE void loopAudio(int index,int repeats);
+    Q_INVOKABLE void archiveEffect(int index);
+    Q_INVOKABLE void cloneEffect(int index);
+    Q_INVOKABLE void orderEffect(int index,int direction);
+    Q_INVOKABLE void attachEffect(QString type,int at,int length,int lane,int amount,QString owner);
     Q_INVOKABLE void splitEffect(int index,int frame);
     Q_INVOKABLE void editEffect(int index,QString type,int at,int length,int lane,int amount);
+    Q_INVOKABLE bool audition(const QString &path);
+    Q_INVOKABLE bool dropSound(const QString &path,int at);
     int count() const { return frames; }
     QImage currentFrame() const { return picture; }
     bool playing() const { return timer.isActive(); }
@@ -112,6 +132,8 @@ public:
     Q_INVOKABLE bool importSrt(const QUrl &file);
     Q_INVOKABLE void transcribe();
     Q_INVOKABLE void generateMedia(const QUrl &asset,const QUrl &destination,bool animated,bool motion=false);
+    Q_INVOKABLE QStringList treatments(bool audio) const;
+    Q_INVOKABLE void processMedia(const QUrl &source,const QUrl &destination,bool audio,int preset,double amount);
     Q_INVOKABLE void effectMedia(const QUrl &asset,const QUrl &destination,double speed,double saturation,double contrast);
     Q_INVOKABLE void fadeClip(bool visual,int index,int frames);
     Q_INVOKABLE void applyTemplate(int type);
@@ -171,8 +193,11 @@ private:
     QVariantList library,publishedLibrary;
     QHash<QString,int> references;
     QHash<QString,QVariant> removedMedia;
+    int monitorGain=100;
+    bool repeatMonitor=false;
     QVariantList captions, effects;
-    QProcess maskJob;
+    QProcess maskJob,tracker;
+    double leftPeak=0,rightPeak=0;
     QHash<QString,int> masksReady;
     QString currentMask;
     bool ensureMasks();
@@ -180,9 +205,13 @@ private:
     void applyVisual(QImage&,const Layer&) const;
     QHash<int,std::array<double,2>> toneState;
     int lastSoundFrame=-1,lastSoundRevision=-1;
-    void applySound(std::array<int,3200>&);
+    void applySound(std::array<int,3200>&,const QString &owner={});
+    void syncEffects();
+    void divideAttachments(const QString &owner,const QString &right,int frame);
+    QVariantList clipboardEffects;
+    QVariantMap savedEffect;
     QString videoEffects(const Layer&,int,int,QStringList&,QStringList&,int&) const;
-    QString soundEffects(int) const;
+    QString soundEffects(int,const QString &owner={}) const;
     QHash<QString,QImage> captionImages;
     QString captionFile(const QVariantMap &caption);
     bool ensureCanvas();

@@ -8,6 +8,7 @@ $env:LOGIXEL_FFMPEG_BIN = $ffmpeg.DirectoryName
 $env:LOGIXEL_PYTHON = "$root/.deps/venv/Scripts/python.exe"
 $env:LOGIXEL_IMPORT_VISUAL = "$PSScriptRoot/import-visual.py"
 $env:LOGIXEL_SPEECH = "$root/.deps/speech"
+$env:LOGIXEL_SOUNDS = "$root/asset/sound"
 $env:LOGIXEL_MASK = "$root/.deps/segmentation/u2netp.onnx"
 $env:LOGIXEL_MLT_DATA = "$sdk/share/mlt"
 $env:LOGIXEL_MLT_PLUGINS = "$sdk/lib/mlt"

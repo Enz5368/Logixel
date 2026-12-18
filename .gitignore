@@ -3,3 +3,5 @@ build/
 dist/
 aqtinstall.log
 *.user
+
+__pycache__/
