@@ -123,8 +123,37 @@ ColumnLayout {
     Slider {visible:!!root.current;Layout.fillWidth:true;from:0;to:Math.max(1,player.count-1);value:player.cursor
         onMoved:{const resume=player.playing;player.seek(Math.round(value));if(resume)player.toggle()}}
     RowLayout {
-        Button {text:"■";implicitWidth:28;onClicked:root.stop()}
-        CheckBox {id:loop;text:"Boucle";implicitWidth:82}
-        Slider {Layout.fillWidth:true;Layout.minimumWidth:30;implicitWidth:47;from:0;to:100;value:root.prefs.soundVolume;onMoved:root.prefs.soundVolume=Math.round(value)}
+        Button {
+            text: "Arrêt"
+            onClicked: root.stop()
+            hoverEnabled: true
+            ToolTip.visible: hovered
+            ToolTip.delay: 450
+            ToolTip.text: "Arrête la préécoute du son."
+        }
+        CheckBox {
+            id: loop
+            text: "Boucle"
+            hoverEnabled: true
+            ToolTip.visible: hovered
+            ToolTip.delay: 450
+            ToolTip.text: "Répète le son pendant la préécoute uniquement. Le montage reste inchangé."
+        }
+        SpinBox {
+            id: previewVolume
+            Layout.fillWidth: true
+            Layout.minimumWidth: 62
+            from: 0
+            to: 100
+            editable: true
+            value: root.prefs.soundVolume
+            onValueModified: root.prefs.soundVolume = value
+            Accessible.name: "Volume de la préécoute en pourcentage"
+            hoverEnabled: true
+            ToolTip.visible: hovered && !activeFocus
+            ToolTip.delay: 450
+            ToolTip.text: "Volume de la préécoute : saisissez un nombre de 0 à 100 ou utilisez les flèches."
+        }
+        Label { text: "%" }
     }
 }
